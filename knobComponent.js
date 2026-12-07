@@ -2,8 +2,8 @@
  * VORTEX MODULAR HUD - Custom SVG + HTML Rotor Rotary Knob Component
  * Supports:
  * - Safari-safe centered HTML/CSS rotor indicator (-135deg to +135deg)
- * - Editable channel names (double-click label or click ✏️ icon) persisted in localStorage
- * - MIDI Learn & Purr Data UDP CC assignment
+ * - Clean subtle MIDI CC badge (visible only when assigned, hovered, or in MIDI Learn)
+ * - Smooth visual pulse feedback when driven by MIDI hardware (absolute or infinite encoders)
  */
 
 class RotaryKnob {
@@ -54,6 +54,7 @@ class RotaryKnob {
     this.isEditingName = false;
     this.startY = 0;
     this.startVal = 0;
+    this._midiFlashTimer = null;
 
     this.initDOM();
     this.updateVisuals();
@@ -88,7 +89,7 @@ class RotaryKnob {
     wrapper.setAttribute('aria-valuenow', this.value);
     wrapper.tabIndex = 0;
 
-    // Header: Editable Label & MIDI CC badge
+    // Header: Clean label & subtle MIDI CC badge
     const header = document.createElement('div');
     header.className = 'knob-header';
 
@@ -98,9 +99,8 @@ class RotaryKnob {
     this.labelSpan = document.createElement('span');
     this.labelSpan.className = 'knob-label';
     this.labelSpan.textContent = this.label;
-    this.labelSpan.title = `Canal TD fijo: ${this.channelName || this.id}`;
 
-    // Renaming disabled: channel IDs are fixed. Button kept hidden for layout/DOM compatibility.
+    // Hidden legacy rename button kept for compatibility
     this.editBtn = document.createElement('button');
     this.editBtn.type = 'button';
     this.editBtn.className = 'knob-edit-btn';
@@ -113,8 +113,6 @@ class RotaryKnob {
 
     this.ccBadge = document.createElement('span');
     this.ccBadge.className = 'knob-cc-badge';
-    this.ccBadge.textContent = this.cc !== null ? `CC ${this.cc}` : 'Learn';
-    this.ccBadge.title = 'Haz clic aquí para activar MIDI Learn en esta perilla (Clic derecho = borrar CC)';
     this.ccBadge.style.cursor = 'pointer';
 
     header.appendChild(this.titleRow);
@@ -136,12 +134,12 @@ class RotaryKnob {
         <stop offset="100%" stop-color="var(--knob-accent-end, #8b5cf6)" />
       </linearGradient>
       <radialGradient id="knob-cap-grad-${this.id}" cx="40%" cy="35%" r="65%">
-        <stop offset="0%" stop-color="rgba(45, 52, 70, 0.95)" />
+        <stop offset="0%" stop-color="rgba(45, 52, 70, 0.96)" />
         <stop offset="70%" stop-color="rgba(18, 22, 32, 0.98)" />
         <stop offset="100%" stop-color="rgba(10, 12, 18, 1)" />
       </radialGradient>
       <filter id="knob-blur-${this.id}" x="-20%" y="-20%" width="140%" height="140%">
-        <feGaussianBlur stdDeviation="2.5" result="glow" />
+        <feGaussianBlur stdDeviation="2" result="glow" />
         <feComposite in="SourceGraphic" in2="glow" operator="over" />
       </filter>
     `;
@@ -153,8 +151,8 @@ class RotaryKnob {
     this.trackArc.setAttribute('d', trackD);
     this.trackArc.setAttribute('class', 'knob-track');
     this.trackArc.setAttribute('fill', 'none');
-    this.trackArc.setAttribute('stroke', 'rgba(255, 255, 255, 0.12)');
-    this.trackArc.setAttribute('stroke-width', '4');
+    this.trackArc.setAttribute('stroke', 'rgba(148, 163, 184, 0.24)');
+    this.trackArc.setAttribute('stroke-width', '4.2');
     this.trackArc.setAttribute('stroke-linecap', 'round');
     svg.appendChild(this.trackArc);
 
@@ -164,7 +162,7 @@ class RotaryKnob {
     this.valueArc.setAttribute('class', 'knob-value-arc');
     this.valueArc.setAttribute('fill', 'none');
     this.valueArc.setAttribute('stroke', `url(#knob-glow-grad-${this.id})`);
-    this.valueArc.setAttribute('stroke-width', '4');
+    this.valueArc.setAttribute('stroke-width', '4.2');
     this.valueArc.setAttribute('stroke-linecap', 'round');
     this.valueArc.setAttribute('stroke-dasharray', `${this.arcLength} ${this.arcLength}`);
     this.valueArc.setAttribute('filter', `url(#knob-blur-${this.id})`);
@@ -174,10 +172,10 @@ class RotaryKnob {
     const cap = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
     cap.setAttribute('cx', this.cx);
     cap.setAttribute('cy', this.cy);
-    cap.setAttribute('r', '20');
+    cap.setAttribute('r', '19.5');
     cap.setAttribute('class', 'knob-cap');
     cap.setAttribute('fill', `url(#knob-cap-grad-${this.id})`);
-    cap.setAttribute('stroke', 'rgba(255, 255, 255, 0.2)');
+    cap.setAttribute('stroke', 'rgba(255, 255, 255, 0.22)');
     cap.setAttribute('stroke-width', '1.2');
     svg.appendChild(cap);
 
@@ -204,53 +202,6 @@ class RotaryKnob {
 
     this.container = wrapper;
     this.bindEvents();
-  }
-
-  startInlineRename() {
-    if (this.isEditingName) return;
-    this.isEditingName = true;
-
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'knob-rename-input';
-    input.value = this.label;
-    input.maxLength = 22;
-
-    this.labelSpan.style.display = 'none';
-    this.editBtn.style.display = 'none';
-    this.titleRow.appendChild(input);
-    input.focus();
-    input.select();
-
-    const commit = () => {
-      if (!this.isEditingName) return;
-      this.isEditingName = false;
-      const cleaned = input.value.trim();
-      if (cleaned) {
-        this.setCustomName(cleaned, true);
-      }
-      input.remove();
-      this.labelSpan.style.display = '';
-      this.editBtn.style.display = '';
-    };
-
-    input.addEventListener('keydown', (e) => {
-      e.stopPropagation();
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        commit();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        this.isEditingName = false;
-        input.remove();
-        this.labelSpan.style.display = '';
-        this.editBtn.style.display = '';
-      }
-    });
-
-    input.addEventListener('blur', commit);
-    input.addEventListener('mousedown', (e) => e.stopPropagation());
-    input.addEventListener('click', (e) => e.stopPropagation());
   }
 
   setCustomName(newName, notify = false) {
@@ -281,7 +232,8 @@ class RotaryKnob {
 
   formatValue(v) {
     if (this.unit === '°') return `${Math.round(v)}°`;
-    if (this.unit === 'BPM') return `${Math.round(v)} BPM`;
+    if (this.unit === '%') return `${Math.round(v)}%`;
+    if (this.unit === 'BPM') return `${Math.round(v)}`;
     if (this.unit === 'x') return `${v.toFixed(1)}x`;
     if (this.max <= 1.0) return v.toFixed(2);
     if (this.max >= 100) return Math.round(v).toString();
@@ -290,6 +242,15 @@ class RotaryKnob {
 
   getNormalized() {
     return Math.max(0, Math.min(1, (this.value - this.min) / (this.max - this.min)));
+  }
+
+  triggerMidiFlash() {
+    if (!this.container) return;
+    this.container.classList.add('knob--midi-active');
+    if (this._midiFlashTimer) clearTimeout(this._midiFlashTimer);
+    this._midiFlashTimer = setTimeout(() => {
+      if (this.container) this.container.classList.remove('knob--midi-active');
+    }, 220);
   }
 
   updateVisuals() {
@@ -309,14 +270,24 @@ class RotaryKnob {
     this.readoutEl.textContent = this.formatValue(this.value);
     this.container.setAttribute('aria-valuenow', this.value);
 
-    // MIDI Badge Visuals
+    // Subtle MIDI CC badge state (only visible when assigned or during MIDI Learn / hover)
+    const hasCC = this.cc !== null && this.cc !== undefined;
+    this.container.classList.toggle('knob--has-cc', hasCC);
+
     if (this.isArmedForMidi) {
       this.ccBadge.classList.add('armed');
-      this.ccBadge.textContent = 'LEARN...';
+      this.ccBadge.classList.remove('is-mapped', 'is-unmapped');
+      this.ccBadge.textContent = 'CC...';
       this.container.classList.add('knob--armed');
+    } else if (hasCC) {
+      this.ccBadge.classList.remove('armed', 'is-unmapped');
+      this.ccBadge.classList.add('is-mapped');
+      this.ccBadge.textContent = `CC ${this.cc}`;
+      this.container.classList.remove('knob--armed');
     } else {
-      this.ccBadge.classList.remove('armed');
-      this.ccBadge.textContent = this.cc !== null ? `CC ${this.cc}` : 'Learn';
+      this.ccBadge.classList.remove('armed', 'is-mapped');
+      this.ccBadge.classList.add('is-unmapped');
+      this.ccBadge.textContent = 'Learn';
       this.container.classList.remove('knob--armed');
     }
   }
@@ -328,6 +299,11 @@ class RotaryKnob {
 
     this.value = finalVal;
     this.updateVisuals();
+
+    if (source && source !== 'ui' && source !== 'internal' && source !== 'scene' && source !== 'reset' && source !== 'three_reset' && source !== 'weather_api') {
+      this.triggerMidiFlash();
+    }
+
     if (triggerChange) {
       this.onChange(this.value, this.getNormalized(), this, source);
     }
@@ -352,8 +328,6 @@ class RotaryKnob {
   }
 
   bindEvents() {
-    // Channel renaming (edit button / label double-click) removed: TD channel IDs stay fixed.
-
     // Direct click on CC / Learn badge arms this knob immediately for Web MIDI Learn
     if (this.ccBadge) {
       this.ccBadge.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -404,7 +378,7 @@ class RotaryKnob {
 
     this.container.addEventListener('mousedown', onMouseDown);
 
-    // Touch Drag (Mobile & Tablet multi-touch support)
+    // Touch Drag (Mobile & Tablet)
     this.container.addEventListener('touchstart', (e) => {
       if (e.touches.length !== 1 || this.isEditingName) return;
       this.isDragging = true;
@@ -445,7 +419,7 @@ class RotaryKnob {
       });
     }
 
-    // Keyboard Accessibility (Arrows, PageUp/Down)
+    // Keyboard Accessibility
     this.container.addEventListener('keydown', (e) => {
       if (this.isEditingName) return;
       const step = e.shiftKey ? this.step * 5 : this.step;

@@ -15,8 +15,8 @@ class VisualEngine {
     this.canvas = canvas;
     this.ok = false;
     this.error = null;
-    this.onBeat = callbacks.onBeat || (() => {});
-    this.onFps = callbacks.onFps || (() => {});
+    this.onBeat = callbacks.onBeat || (() => { });
+    this.onFps = callbacks.onFps || (() => { });
 
     // Parameters. Most are normalized 0..1; `bpm` is raw BPM.
     this.params = {
@@ -60,7 +60,73 @@ class VisualEngine {
       bass: 0,
       mid: 0,
       treble: 0,
+      rawBass: 0,
+      rawMid: 0,
+      rawTreble: 0,
+      beatPulse: 0,
+      onset: 0,
+      peakBass: 0,
+      peakMid: 0,
+      peakTreble: 0,
       spectrum16: new Array(16).fill(0)
+    };
+    this._audioState = {
+      lastRunMs: -1,
+      prevMs: 0,
+      agcPeak: { bass: 0.35, mid: 0.32, treble: 0.28 },
+      specAgc: new Float32Array(16).fill(0.32),
+      bassAvg: 0,
+      prevBassGated: 0,
+      prevMidGated: 0,
+      lastBeatMs: 0,
+      peakHold: { bass: 0, mid: 0, treble: 0 },
+      peakHoldUntil: { bass: 0, mid: 0, treble: 0 }
+    };
+
+    // Smooth parameter interpolation (cancelled instantly on manual/MIDI input)
+    this.renderParams = {
+      frequency: this.params.frequency,
+      detail: this.params.detail,
+      speed: this.params.speed,
+      mix: this.params.mix,
+      displace: this.params.displace,
+      warpScale: this.params.warpScale,
+      audioDepth: this.params.audioDepth,
+      feedback: this.params.feedback,
+      chroma: this.params.chroma,
+      hue: this.params.hue,
+      contrast: this.params.contrast,
+      kaleido: this.params.kaleido,
+      mirrorAngle: this.params.mirrorAngle
+    };
+    this.paramLerps = Object.create(null);
+    this.audioMod = { displace: 0, feedback: 0, chroma: 0, kaleido: 0 };
+
+    // Crossfade 2D, calibrated palette blending, source fade, and smooth toggles
+    this.prevGenMode = 0;
+    this.genBlend = 0.0;
+    this.genBlendDuration = 0.35;
+    this.paletteIndex = 0;
+    this.prevPaletteIndex = 0;
+    this.paletteMix = 1.0;
+    this.paletteDuration = 0.38;
+    this.sourceFade = 0.0;
+    this.sourceFadeDuration = 0.28;
+    this.invertSmooth = 0.0;
+    this.monoSmooth = 0.0;
+    this._threeFrameParams = {
+      frequency: this.params.frequency,
+      detail: this.params.detail,
+      speed: this.params.speed,
+      audioDepth: this.params.audioDepth,
+      mirrorAngle: this.params.mirrorAngle,
+      chroma: this.params.chroma,
+      hue: this.params.hue,
+      monochrome: this.params.monochrome,
+      paletteIndex: this.paletteIndex,
+      prevPaletteIndex: this.prevPaletteIndex,
+      paletteMix: this.paletteMix,
+      bpm: this.params.bpm
     };
     this.media = { el: null, type: null, texture: null, width: 1, height: 1, ready: false, has: false };
     this.mediaTransform = { x: 0.0, y: 0.0, zoom: 1.0 };
@@ -76,10 +142,10 @@ class VisualEngine {
     // Optional Three.js 3D Engine (paused at 0% GPU unless sourceMode === 'three')
     this.threeEngine = (typeof ThreeVisualEngine !== 'undefined')
       ? new ThreeVisualEngine({
-          width: 960,
-          height: 540,
-          onCameraReset: callbacks.onThreeCameraReset || null
-        })
+        width: 960,
+        height: 540,
+        onCameraReset: callbacks.onThreeCameraReset || null
+      })
       : null;
 
     this.isRunning = false;
@@ -130,11 +196,84 @@ class VisualEngine {
 
   static get BLIT() {
     return `
-      precision mediump float;
+      #ifdef GL_FRAGMENT_PRECISION_HIGH
+        precision highp float;
+      #else
+        precision mediump float;
+      #endif
       varying vec2 v_uv;
       uniform sampler2D u_tex;
       uniform float u_opacity;
-      void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * u_opacity, 1.0); }`;
+      uniform vec2  u_res;
+      uniform float u_burst;
+      uniform float u_invert;
+      uniform float u_chroma;
+      uniform float u_beat;
+      uniform float u_mono;
+      uniform float u_pixelCrt;
+      uniform float u_time;
+      uniform float u_useTexture;
+
+      vec3 acesFilm(vec3 x) {
+        float a = 2.51;
+        float b = 0.03;
+        float c = 2.43;
+        float d = 0.59;
+        float e = 0.14;
+        return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+      }
+
+      void main() {
+        vec3 col = texture2D(u_tex, v_uv).rgb;
+
+        // Subtle single-pass highlight lift (zero extra texture fetches)
+        float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float hi = max(luma - 0.58, 0.0);
+        col += col * (hi * (0.28 + u_chroma * 0.24 + u_beat * 0.16));
+
+        // Optical Flash burst (exposure + radial sheen compressed cleanly by ACES)
+        if (u_burst > 0.001) {
+          float radial = 1.0 - smoothstep(0.0, 0.95, length(v_uv - 0.5));
+          col *= (1.0 + u_burst * (1.25 + radial * 0.45));
+          col += vec3(1.0, 0.985, 0.96) * (u_burst * u_burst * (0.28 + radial * 0.18));
+        }
+
+        // ACES Filmic Tone Mapping applied ONLY on final screen output (never inside feedback FBO)
+        // Gently blended on Three.js / media textures to avoid double-ACES shadow crushing
+        if (u_useTexture > 0.5) {
+          col = mix(col, acesFilm(col * 1.12), 0.42);
+        } else {
+          col = acesFilm(col * 1.08);
+        }
+
+        // Smooth Monochrome platinum S-curve
+        if (u_mono > 0.001) {
+          float ml = dot(col, vec3(0.299, 0.587, 0.114));
+          float scurve = smoothstep(0.04, 0.96, clamp((ml - 0.5) * 1.28 + 0.5, 0.0, 1.0));
+          vec3 monoCol = vec3(scurve) * vec3(0.97, 0.99, 1.03);
+          col = mix(col, monoCol, clamp(u_mono, 0.0, 1.0));
+        }
+
+        // Sober stage vignette (final screen output only)
+        vec2 vigUv = (v_uv - 0.5) * vec2(u_res.x / max(u_res.y, 1.0), 1.0);
+        float vig = 1.0 - smoothstep(0.45, 1.38, length(vigUv)) * 0.16;
+        col *= vig;
+
+        // Optional CRT scanline & aperture mask on final screen output
+        if (u_pixelCrt > 0.5) {
+          float scanline = 0.78 + 0.22 * sin(gl_FragCoord.y * 1.5 + u_time * 5.0);
+          float aperture = 0.93 + 0.07 * sin(gl_FragCoord.x * 2.2);
+          col *= scanline * aperture;
+        }
+
+        // Smooth tonal inversion preserving contrast
+        if (u_invert > 0.001) {
+          vec3 invCol = clamp((1.0 - col - 0.5) * 1.08 + 0.5, 0.0, 1.0);
+          col = mix(col, invCol, clamp(u_invert, 0.0, 1.0));
+        }
+
+        gl_FragColor = vec4(clamp(col, 0.0, 1.0) * u_opacity, 1.0);
+      }`;
   }
 
   static get FRAGMENT() {
@@ -156,6 +295,13 @@ class VisualEngine {
       uniform float u_mediaZoom;
 
       uniform int   u_genMode;
+      uniform int   u_prevGenMode;
+      uniform float u_genBlend;
+      uniform float u_paletteA;
+      uniform float u_paletteB;
+      uniform float u_paletteMix;
+      uniform float u_sourceFade;
+
       uniform float u_freq;
       uniform float u_detail;
       uniform float u_displace;
@@ -228,8 +374,8 @@ class VisualEngine {
 
       float fbm(vec3 p, float detail) {
         float v = 0.0, a = 0.5;
-        int oct = 2 + int(detail * 4.0);
-        for (int i = 0; i < 6; i++) {
+        int oct = 2 + int(clamp(detail, 0.0, 1.0) * 3.0);
+        for (int i = 0; i < 5; i++) {
           if (i >= oct) break;
           v += a * snoise(p);
           p *= 2.03;
@@ -252,6 +398,46 @@ class VisualEngine {
         return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
       }
 
+      // Perceptually calibrated 4-stop stage palettes (deep shadow -> mid -> luminous crest)
+      vec3 samplePalette(float idx, float t) {
+        float x = clamp(t, 0.0, 1.0);
+        vec3 c0; vec3 c1; vec3 c2; vec3 c3;
+        if (idx < 0.5) {
+          // 0: Original (Abyssal Navy -> Deep Teal -> Cyan/Emerald -> Glacial Mist)
+          c0 = vec3(0.016, 0.039, 0.094);
+          c1 = vec3(0.031, 0.220, 0.361);
+          c2 = vec3(0.047, 0.725, 0.580);
+          c3 = vec3(0.847, 0.973, 1.000);
+        } else if (idx < 1.5) {
+          // 1: Cyberpunk (Obsidian -> Indigo/Violet -> Electric Magenta -> Neon Cyan)
+          c0 = vec3(0.027, 0.016, 0.071);
+          c1 = vec3(0.231, 0.051, 0.369);
+          c2 = vec3(0.882, 0.114, 0.455);
+          c3 = vec3(0.133, 0.953, 1.000);
+        } else if (idx < 2.5) {
+          // 2: Infrared (Thermal Void -> Crimson -> Incandescent Ember -> Warm Gold)
+          c0 = vec3(0.035, 0.012, 0.031);
+          c1 = vec3(0.431, 0.063, 0.184);
+          c2 = vec3(0.910, 0.365, 0.102);
+          c3 = vec3(1.000, 0.894, 0.518);
+        } else {
+          // 3: Monochrome (Ink Black -> Graphite -> Silver -> Platinum White)
+          c0 = vec3(0.020, 0.024, 0.031);
+          c1 = vec3(0.169, 0.192, 0.239);
+          c2 = vec3(0.553, 0.600, 0.682);
+          c3 = vec3(0.945, 0.961, 0.976);
+        }
+        if (x < 0.34) return mix(c0, c1, smoothstep(0.0, 0.34, x));
+        if (x < 0.72) return mix(c1, c2, smoothstep(0.34, 0.72, x));
+        return mix(c2, c3, smoothstep(0.72, 1.0, x));
+      }
+
+      vec3 evalPalette(float t) {
+        vec3 pa = samplePalette(u_paletteA, t);
+        vec3 pb = samplePalette(u_paletteB, t);
+        return mix(pa, pb, clamp(u_paletteMix, 0.0, 1.0));
+      }
+
       // Mirrored repeat so kaleido / zoom-out never shows black borders
       vec2 mirrorUV(vec2 uv) { return 1.0 - abs(mod(uv, 2.0) - 1.0); }
 
@@ -263,27 +449,70 @@ class VisualEngine {
         return clamp(mirrorUV(centeredUv), 0.001, 0.999);
       }
 
-      vec3 generator(vec2 p, float t) {
-        float f = 0.8 + u_freq * 5.0;
-        float n;
-        if (u_genMode == 0) {            // Fluid noise contours
-          n = fbm(vec3(p * f, t * 0.6), u_detail) * 0.5 + 0.5;
-          n = sin(n * 10.0 + t) * 0.5 + 0.5;
-        } else if (u_genMode == 1) {     // Vortex tunnel
+      vec3 generatorMode(int mode, vec2 p, float t) {
+        float f = 0.85 + u_freq * 4.8;
+        float det = clamp(u_detail, 0.0, 1.0);
+        float field = 0.0;
+        float ridge = 0.0;
+
+        if (mode == 0) {
+          // Fluid: crisp domain-warped silk contours + fine high-detail filaments
+          vec2 dw = vec2(
+            snoise(vec3(p * (f * 0.55), t * 0.38)),
+            snoise(vec3(p * (f * 0.55) + 4.7, t * 0.38 + 2.1))
+          );
+          vec2 q = p + dw * (0.14 + det * 0.24);
+          float baseN = fbm(vec3(q * f, t * 0.52), det) * 0.5 + 0.5;
+          float wave = sin(baseN * (7.5 + det * 5.0) + t * 1.15) * 0.5 + 0.5;
+          float filament = pow(1.0 - abs(sin(baseN * 14.0 - t * 0.85)), 3.2 + det * 2.0);
+          field = clamp(wave * 0.72 + baseN * 0.28, 0.0, 1.0);
+          ridge = filament * (0.35 + det * 0.5);
+        } else if (mode == 1) {
+          // Vortex: exponential depth tunnel with crisp harmonic arms
           float r = length(p);
           float a = atan(p.y, p.x);
-          n = sin(0.5 / (r + 0.06) * f * 2.0 - t * 3.0 + a * 3.0) * 0.5 + 0.5;
-        } else if (u_genMode == 2) {     // Concentric rings
-          n = cos(length(p) * f * 9.0 - t * 2.5 + fbm(vec3(p * 2.0, t * 0.3), u_detail) * 2.0);
-          n = smoothstep(0.0, 1.0, abs(n));
-        } else {                         // Interference geometry
-          float v1 = sin(p.x * f * 4.0 + t);
-          float v2 = sin(p.y * f * 4.0 - t * 0.8);
-          float v3 = sin((p.x + p.y) * f * 2.5 + t * 1.3);
-          n = (v1 + v2 + v3) / 6.0 + 0.5;
+          float depth = 0.65 / (r + 0.075);
+          float spiral = sin(depth * f * 1.65 - t * 2.8 + a * (3.0 + floor(det * 3.0)));
+          float striation = sin(a * (8.0 + det * 10.0) + depth * 0.65 - t * 1.6) * 0.5 + 0.5;
+          float coreFade = smoothstep(0.015, 0.36, r);
+          field = clamp((spiral * 0.5 + 0.5) * (0.62 + 0.38 * striation) * coreFade, 0.0, 1.0);
+          ridge = pow(max(0.0, spiral), 3.0 + det * 2.5) * coreFade * (0.45 + u_beat * 0.3);
+        } else if (mode == 2) {
+          // Rings: crisp interference wave-rings with luminous crests
+          float r = length(p);
+          float organic = fbm(vec3(p * (1.6 + det * 1.5), t * 0.32), det) * (1.2 + det * 1.4);
+          float phase = r * f * 8.2 - t * 2.35 + organic;
+          float c = cos(phase);
+          float sharp = pow(1.0 - abs(c), 2.2 + det * 2.6);
+          float body = smoothstep(-0.35, 0.85, c * 0.5 + 0.5);
+          float falloff = exp(-r * 0.32);
+          field = clamp(body * (0.55 + 0.45 * falloff), 0.0, 1.0);
+          ridge = sharp * (0.5 + det * 0.45) * (0.65 + 0.35 * falloff);
+        } else {
+          // Geo: architectural interference lattice with sharp folded edges
+          float s1 = sin(p.x * f * 4.2 + t * 0.95);
+          float s2 = sin(p.y * f * 4.2 - t * 0.78);
+          float s3 = sin((p.x + p.y) * f * 2.8 + t * 1.2);
+          float s4 = cos((p.x - p.y) * f * (2.2 + det * 1.8) - t * 0.85);
+          float lattice = (s1 + s2 + s3 + s4 * (0.4 + det * 0.5)) / (3.4 + det * 0.5) * 0.5 + 0.5;
+          float edge = pow(1.0 - abs(sin((p.x * s2 + p.y * s1) * (1.5 + det * 2.5) + t * 0.5)), 3.0);
+          field = smoothstep(0.08, 0.94, lattice);
+          ridge = edge * (0.35 + det * 0.55);
         }
-        float hue = fract(0.55 + n * 0.35 + u_mid * 0.15);
-        return hsv2rgb(vec3(hue, 0.8, pow(n, 1.3)));
+
+        float colorCoord = clamp(field * 0.82 + ridge * 0.24 + u_mid * 0.10 + u_beat * 0.06, 0.0, 1.0);
+        vec3 col = evalPalette(colorCoord);
+        float lum = mix(0.22, 1.0, pow(field, 1.15)) + ridge * (0.36 + u_beat * 0.22);
+        return col * clamp(lum, 0.0, 1.25);
+      }
+
+      vec3 genEval(vec2 p, float t) {
+        vec3 cur = generatorMode(u_genMode, p, t);
+        if (u_genBlend > 0.001) {
+          vec3 prev = generatorMode(u_prevGenMode, p, t);
+          return mix(cur, prev, clamp(u_genBlend, 0.0, 1.0));
+        }
+        return cur;
       }
 
       void main() {
@@ -320,10 +549,10 @@ class VisualEngine {
 
         vec3 src;
         if (u_useTexture > 0.5) {
-          // MEDIA MODE: sample the active image/video/webcam texture directly
-          vec2 pw = p + warp * (u_displace * 0.14 + u_bass * 0.06);
+          // MEDIA / 3D MODE: sample the active image/video/webcam/Three.js texture
+          vec2 pw = p + warp * (u_displace * 0.14 + u_bass * 0.05);
           float len = length(pw);
-          vec2 radialDir = (len > 0.0001 ? pw / len : vec2(1.0, 0.0)) * (u_chroma * 0.035 + u_treble * 0.01);
+          vec2 radialDir = (len > 0.0001 ? pw / len : vec2(1.0, 0.0)) * (u_chroma * 0.032 + u_treble * 0.008);
           vec2 orthoDir = vec2(-radialDir.y, radialDir.x) * (u_chroma * 0.35);
           vec2 rgbOffset = radialDir + vec2(crtWave, 0.0);
           src = vec3(
@@ -331,73 +560,83 @@ class VisualEngine {
             texture2D(u_media, coverUV(pw + orthoDir, aspect)).g,
             texture2D(u_media, coverUV(pw - rgbOffset, aspect)).b
           );
+          // Subtle palette grading on media/3D when Cyberpunk or Infrared is active
+          float texLuma = dot(src, vec3(0.299, 0.587, 0.114));
+          vec3 palTint = evalPalette(clamp(texLuma * 0.92 + 0.06, 0.0, 1.0));
+          float isCyber = 1.0 - min(1.0, abs(u_paletteB - 1.0));
+          float isInfra = 1.0 - min(1.0, abs(u_paletteB - 2.0));
+          float gradeAmt = clamp((isCyber * 0.32 + isInfra * 0.42) * clamp(u_paletteMix, 0.0, 1.0), 0.0, 0.45);
+          src = mix(src, mix(src, palTint, 0.65) * (0.75 + texLuma * 0.65), gradeAmt);
         } else {
           // GENERATIVE MODE: procedural noise synth
-          vec2 pw = p + warp * (u_displace * 0.25 + u_bass * 0.08);
+          vec2 pw = p + warp * (u_displace * 0.24 + u_bass * 0.065);
           float len = length(pw);
-          vec2 radialDir = (len > 0.0001 ? pw / len : vec2(1.0, 0.0)) * (u_chroma * 0.035 + u_treble * 0.01);
+          vec2 radialDir = (len > 0.0001 ? pw / len : vec2(1.0, 0.0)) * (u_chroma * 0.032 + u_treble * 0.008);
           vec2 crtOff = u_pixelCrt > 0.5 ? vec2(crtWave * 1.6, 0.0) : vec2(0.0);
           vec2 totalOff = radialDir + crtOff;
           if (length(totalOff) > 0.0002) {
             src = vec3(
-              generator(pw + totalOff, t).r,
-              generator(pw, t).g,
-              generator(pw - totalOff, t).b
+              genEval(pw + totalOff, t).r,
+              genEval(pw, t).g,
+              genEval(pw - totalOff, t).b
             );
           } else {
-            src = generator(pw, t);
+            src = genEval(pw, t);
           }
         }
 
-        // HSV Adjust + Psychedelic Saturation & Chromatic Contrast Boost (CHROMA knob)
+        // HSV Adjust + Controlled Saturation / Hue Rotation (no blown-out clipping)
         if (u_hue > 0.001 || u_chroma > 0.001) {
           vec3 h = rgb2hsv(src);
           h.x = fract(h.x + u_hue);
-          float saturation = 1.0 + u_chroma * 1.8;
-          h.y = clamp(h.y * saturation + u_chroma * 0.18, 0.0, 1.0);
+          float saturation = 1.0 + u_chroma * 0.85;
+          h.y = clamp(h.y * saturation + u_chroma * 0.08, 0.0, 1.0);
           src = hsv2rgb(h);
           if (u_chroma > 0.001) {
-            src = clamp((src - 0.5) * (1.0 + u_chroma * 0.45) + 0.5, 0.0, 1.0);
+            src = clamp((src - 0.5) * (1.0 + u_chroma * 0.24) + 0.5, 0.0, 1.0);
           }
         }
 
         if (u_useTexture < 0.5) {
-          src = clamp((src - 0.5) * (0.5 + u_contrast) + 0.5, 0.0, 1.0);
+          src = clamp((src - 0.5) * (0.62 + u_contrast * 0.78) + 0.5, 0.0, 1.0);
         }
 
-        // Feedback TOP (previous frame, slightly zoomed + rotated, RGB split)
+        // Feedback TOP (previous frame, slightly zoomed + rotated, clean tail decay)
         vec2 fuv = v_uv - 0.5;
-        float fr = 0.0025;
+        float fr = 0.0022;
         fuv = mat2(cos(fr), sin(fr), -sin(fr), cos(fr)) * fuv;
         fuv = fuv * u_fbZoom + 0.5;
-        vec2 fdir = (v_uv - 0.5) * u_chroma * 0.024 + vec2(crtWave * 0.5, 0.0);
+        vec2 fdir = (v_uv - 0.5) * (u_chroma * 0.020 + u_burst * 0.008) + vec2(crtWave * 0.5, 0.0);
         vec3 fb = vec3(texture2D(u_prev, fuv + fdir).r,
                        texture2D(u_prev, fuv).g,
                        texture2D(u_prev, fuv - fdir).b);
 
+        // Clean feedback trail: preserve blacks, prevent muddy buildup, gently desaturate tail
+        float fbLuma = dot(fb, vec3(0.299, 0.587, 0.114));
+        vec3 fbClean = max(fb - vec3(0.0022), vec3(0.0));
+        fbClean = mix(vec3(fbLuma), fbClean, 0.965);
+        float decay = mix(0.972, 0.915, clamp(fbLuma, 0.0, 1.0));
+        fbClean *= decay;
+
         float w = u_feedback;
         vec3 col;
-        if (u_useTexture > 0.5) {
-          // Clean proportional motion trail on media so the image stays 100% visible and never washes out
-          col = mix(src, fb * 0.96, w * 0.65);
+        if (u_sourceFade > 0.001) {
+          // Smooth crossfade when switching 2D <-> 3D or between 3D worlds
+          float alphaIn = clamp(1.0 - u_sourceFade * 0.82, 0.14, 1.0);
+          col = mix(fbClean * 0.92, src, alphaIn);
+        } else if (u_useTexture > 0.5) {
+          col = mix(src, fbClean * 0.96, w * 0.65);
         } else {
-          col = mix(src, fb, w);
+          col = mix(src, fbClean, w);
         }
 
-        // Only manual Flash burst adds brightness; BPM pulse modulates target FX without brightness flicker
-        col += vec3(u_burst * 0.6);
-
-        if (u_pixelCrt > 0.5) {
-          float scanline = 0.76 + 0.24 * sin(gl_FragCoord.y * 1.5 + t * 5.0);
-          float aperture = 0.92 + 0.08 * sin(gl_FragCoord.x * 2.2);
-          col *= scanline * aperture;
-        }
-
+        // Keep monochrome feedback clean (no repetitive S-curve inside FBO)
         if (u_mono > 0.5) {
           float luma = dot(col, vec3(0.299, 0.587, 0.114));
-          col = vec3(clamp((luma - 0.5) * 1.45 + 0.5, 0.0, 1.0));
+          col = mix(col, vec3(luma), 0.92);
         }
-        if (u_invert > 0.5) col = 1.0 - col;
+
+        // ACES, vignette, optical Flash and Invert are intentionally applied ONLY in BLIT pass
         gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
       }`;
   }
@@ -434,12 +673,15 @@ class VisualEngine {
     this.main = this.link(VisualEngine.VERTEX, VisualEngine.FRAGMENT, [
       'u_res', 'u_time', 'u_prev', 'u_media', 'u_useTexture', 'u_mediaRes',
       'u_mediaOffset', 'u_mediaZoom',
-      'u_genMode', 'u_freq', 'u_detail', 'u_displace', 'u_warpScale',
+      'u_genMode', 'u_prevGenMode', 'u_genBlend', 'u_paletteA', 'u_paletteB', 'u_paletteMix', 'u_sourceFade',
+      'u_freq', 'u_detail', 'u_displace', 'u_warpScale',
       'u_feedback', 'u_fbZoom', 'u_chroma', 'u_hue', 'u_contrast', 'u_mono',
       'u_kaleido', 'u_zoom', 'u_rot', 'u_burst', 'u_beat', 'u_invert', 'u_pixelCrt',
       'u_bass', 'u_mid', 'u_treble'
     ]);
-    this.blit = this.link(VisualEngine.VERTEX, VisualEngine.BLIT, ['u_tex', 'u_opacity']);
+    this.blit = this.link(VisualEngine.VERTEX, VisualEngine.BLIT, [
+      'u_tex', 'u_opacity', 'u_res', 'u_burst', 'u_invert', 'u_chroma', 'u_beat', 'u_mono', 'u_pixelCrt', 'u_time', 'u_useTexture'
+    ]);
   }
 
   initGeometry() {
@@ -568,6 +810,7 @@ class VisualEngine {
   }
 
   clearMedia() {
+    const wasExternalSource = (this.sourceMode === 'three' || this.sourceMode === 'media');
     if (this.threeEngine) this.threeEngine.setActive(false);
     this.media.el = null;
     this.media.type = null;
@@ -575,11 +818,17 @@ class VisualEngine {
     this.media.has = false;
     this.sourceMode = 'generator';
     this.params.useTexture = 0.0;
-    this.clearFBOs();
+    if (wasExternalSource) {
+      this.triggerSourceTransition(this.sourceFadeDuration);
+    } else {
+      this.clearFBOs();
+    }
   }
 
   setThreeWorld(worldIndex) {
     if (!this.threeEngine || !this.threeEngine.ok) return false;
+    const prevMode = this.sourceMode;
+    const prevWorld = this.threeEngine.worldIndex;
     this.media.el = null;
     this.media.type = 'three';
     this.media.width = this.threeEngine.width;
@@ -590,7 +839,9 @@ class VisualEngine {
     this.params.useTexture = 1.0;
     this.threeEngine.setWorld(worldIndex);
     this.threeEngine.setActive(true);
-    this.clearFBOs();
+    if (prevMode !== 'three' || prevWorld !== this.threeEngine.worldIndex) {
+      this.triggerSourceTransition(this.sourceFadeDuration);
+    }
     return true;
   }
 
@@ -609,7 +860,24 @@ class VisualEngine {
   uploadThreeFrame(dt) {
     if (this.sourceMode !== 'three' || !this.threeEngine || !this.threeEngine.ok || !this.gl) return;
     if (!this.threeEngine.active) this.threeEngine.setActive(true);
-    this.threeEngine.renderFrame(dt, this.audio, this.params, this.beatPos);
+    if (this.threeEngine.canvas.width < 2 || this.threeEngine.canvas.height < 2) {
+      this.threeEngine.renderer.setSize(this.threeEngine.width, this.threeEngine.height, false);
+    }
+    const tfp = this._threeFrameParams;
+    const RP = this.renderParams || this.params;
+    tfp.frequency = RP.frequency;
+    tfp.detail = RP.detail;
+    tfp.speed = RP.speed;
+    tfp.audioDepth = RP.audioDepth;
+    tfp.mirrorAngle = RP.mirrorAngle;
+    tfp.chroma = Math.min(1.5, RP.chroma + (this.audioMod.chroma || 0));
+    tfp.hue = RP.hue;
+    tfp.monochrome = Boolean(this.params.monochrome);
+    tfp.paletteIndex = this.paletteIndex;
+    tfp.prevPaletteIndex = this.prevPaletteIndex;
+    tfp.paletteMix = this.paletteMix;
+    tfp.bpm = this.params.bpm;
+    this.threeEngine.renderFrame(dt, this.audio, tfp, this.beatPos);
 
     const gl = this.gl;
     try {
@@ -684,7 +952,7 @@ class VisualEngine {
     if (!a.analyser) {
       a.analyser = a.context.createAnalyser();
       a.analyser.fftSize = 1024;
-      a.analyser.smoothingTimeConstant = 0.72;
+      a.analyser.smoothingTimeConstant = 0.28;
       a.data = new Uint8Array(a.analyser.frequencyBinCount);
     }
     if (!a.masterGain) {
@@ -708,7 +976,7 @@ class VisualEngine {
     a.thruEnabled = Boolean(enabled);
     if (!a.monitorGain) return a.thruEnabled;
     if (a.context.state === 'suspended') {
-      a.context.resume().catch(() => {});
+      a.context.resume().catch(() => { });
     }
     a.monitorGain.gain.setValueAtTime(a.thruEnabled ? 1.0 : 0.0, a.context.currentTime);
     return a.thruEnabled;
@@ -721,13 +989,13 @@ class VisualEngine {
         a.stream.getTracks().forEach(t => t.stop());
         a.stream = null;
       }
-    } catch (e) {}
+    } catch (e) { }
     try {
       if (a.streamSource) {
         a.streamSource.disconnect();
         a.streamSource = null;
       }
-    } catch (e) {}
+    } catch (e) { }
     // NEVER disconnect a.mediaSource, a.analyser, a.monitorGain, or a.masterGain!
   }
 
@@ -790,7 +1058,7 @@ class VisualEngine {
     }
 
     if (a.objectUrl) {
-      try { URL.revokeObjectURL(a.objectUrl); } catch (e) {}
+      try { URL.revokeObjectURL(a.objectUrl); } catch (e) { }
       a.objectUrl = null;
     }
 
@@ -823,9 +1091,27 @@ class VisualEngine {
     }
     a.element.pause();
     a.active = false;
-    a.bass = a.mid = a.treble = 0;
-    if (Array.isArray(a.spectrum16)) a.spectrum16.fill(0);
+    this._resetAudioEnvelopeState();
     return false;
+  }
+
+  _resetAudioEnvelopeState() {
+    const a = this.audio;
+    a.bass = a.mid = a.treble = 0;
+    a.rawBass = a.rawMid = a.rawTreble = 0;
+    a.beatPulse = 0;
+    a.onset = 0;
+    a.peakBass = a.peakMid = a.peakTreble = 0;
+    if (Array.isArray(a.spectrum16)) a.spectrum16.fill(0);
+    if (this._audioState) {
+      this._audioState.agcPeak = { bass: 0.35, mid: 0.32, treble: 0.28 };
+      this._audioState.specAgc.fill(0.32);
+      this._audioState.bassAvg = 0;
+      this._audioState.prevBassGated = 0;
+      this._audioState.prevMidGated = 0;
+      this._audioState.peakHold = { bass: 0, mid: 0, treble: 0 };
+      this._audioState.peakHoldUntil = { bass: 0, mid: 0, treble: 0 };
+    }
   }
 
   stopAudio() {
@@ -833,8 +1119,7 @@ class VisualEngine {
     this._disconnectAudioInputs();
     a.active = false;
     a.mode = 'none';
-    a.bass = a.mid = a.treble = 0;
-    if (Array.isArray(a.spectrum16)) a.spectrum16.fill(0);
+    this._resetAudioEnvelopeState();
   }
 
   async toggleAudio(deviceId = '') {
@@ -847,9 +1132,17 @@ class VisualEngine {
 
   readAudio(audioSensOverride = null) {
     const a = this.audio;
+    const st = this._audioState;
     if (!a.active || !a.analyser) return;
+
+    const now = performance.now();
+    if (st.lastRunMs >= 0 && (now - st.lastRunMs) < 4) return;
+    const dt = st.prevMs > 0 ? Math.min(0.08, Math.max(0.004, (now - st.prevMs) / 1000)) : 0.016;
+    st.lastRunMs = now;
+    st.prevMs = now;
+
     if (a.analyser.fftSize !== 1024) a.analyser.fftSize = 1024;
-    if (a.analyser.smoothingTimeConstant !== 0.72) a.analyser.smoothingTimeConstant = 0.72;
+    if (a.analyser.smoothingTimeConstant !== 0.28) a.analyser.smoothingTimeConstant = 0.28;
     if (!a.data || a.data.length !== a.analyser.frequencyBinCount) {
       a.data = new Uint8Array(a.analyser.frequencyBinCount);
     }
@@ -863,7 +1156,7 @@ class VisualEngine {
     const rawSens = (audioSensOverride !== null && audioSensOverride !== undefined)
       ? Number(audioSensOverride)
       : (Number(this.params.audioDepth) || 0.5);
-    const audioSens = rawSens <= 0.01 ? 0 : (0.55 + Math.min(1.0, rawSens) * 0.9);
+    const audioSensGain = rawSens <= 0.01 ? 0 : (0.55 + Math.min(1.0, rawSens) * 0.72);
 
     const avgRange = (from, to) => {
       const start = Math.max(1, Math.min(maxBin, from));
@@ -873,6 +1166,13 @@ class VisualEngine {
       return s / ((end - start + 1) * 255);
     };
 
+    const gateBand = (raw, floor) => {
+      if (raw <= floor) return 0.0;
+      const t = Math.max(0.0, Math.min(1.0, (raw - floor) / (floor * 1.1)));
+      const soft = t * t * (3.0 - 2.0 * t);
+      return ((raw - floor) / (1.0 - floor)) * soft;
+    };
+
     const bassFrom = Math.max(1, Math.round(20 / binHz));
     const bassTo = Math.max(bassFrom + 1, Math.round(250 / binHz));
     const midFrom = bassTo;
@@ -880,13 +1180,80 @@ class VisualEngine {
     const trebleFrom = midTo;
     const trebleTo = Math.min(maxBin, Math.max(trebleFrom + 1, Math.round(12000 / binHz)));
 
-    const bassRaw = avgRange(bassFrom, bassTo);
-    const midRaw = avgRange(midFrom, midTo);
-    const trebleRaw = avgRange(trebleFrom, trebleTo);
+    const bassGated = gateBand(avgRange(bassFrom, bassTo), 0.04);
+    const midGated = gateBand(avgRange(midFrom, midTo), 0.028);
+    const trebleGated = gateBand(avgRange(trebleFrom, trebleTo), 0.020);
 
-    a.bass = Math.min(1.0, Math.max(0.0, bassRaw * 0.95 * audioSens));
-    a.mid = Math.min(1.0, Math.max(0.0, Math.pow(midRaw, 0.85) * 1.65 * audioSens));
-    a.treble = Math.min(1.0, Math.max(0.0, Math.pow(trebleRaw, 0.78) * 2.85 * audioSens));
+    a.rawBass = bassGated;
+    a.rawMid = midGated;
+    a.rawTreble = trebleGated;
+
+    const updateAgc = (key, gated, minCeil) => {
+      let p = st.agcPeak[key] * Math.exp(-dt / 4.2);
+      if (gated > 0.025 && gated > p) p = gated;
+      p = Math.max(minCeil, p);
+      st.agcPeak[key] = p;
+      return p;
+    };
+
+    const bassAgc = updateAgc('bass', bassGated, 0.30);
+    const midAgc = updateAgc('mid', midGated, 0.26);
+    const trebleAgc = updateAgc('treble', trebleGated, 0.22);
+
+    const bassTarget = (audioSensGain > 0 && bassGated > 0)
+      ? Math.min(1.0, Math.pow(bassGated / bassAgc, 0.88) * audioSensGain)
+      : 0.0;
+    const midTarget = (audioSensGain > 0 && midGated > 0)
+      ? Math.min(1.0, Math.pow(midGated / midAgc, 0.86) * audioSensGain)
+      : 0.0;
+    const trebleTarget = (audioSensGain > 0 && trebleGated > 0)
+      ? Math.min(1.0, Math.pow(trebleGated / trebleAgc, 0.84) * audioSensGain)
+      : 0.0;
+
+    const envStep = (cur, target, attackSec, releaseSec) => {
+      const tau = target > cur ? attackSec : releaseSec;
+      const alpha = 1.0 - Math.exp(-dt / Math.max(0.001, tau));
+      let next = cur + (target - cur) * alpha;
+      if (target === 0.0 && next < 0.0025) next = 0.0;
+      return Math.max(0.0, Math.min(1.0, next));
+    };
+
+    a.bass = envStep(a.bass, bassTarget, 0.026, 0.24);
+    a.mid = envStep(a.mid, midTarget, 0.032, 0.22);
+    a.treble = envStep(a.treble, trebleTarget, 0.020, 0.17);
+
+    // Clean beat / onset detection via spectral flux on low+mid
+    st.bassAvg += (bassGated - st.bassAvg) * (1.0 - Math.exp(-dt / 0.45));
+    const flux = Math.max(0.0, bassGated - st.prevBassGated) + Math.max(0.0, midGated - st.prevMidGated) * 0.35;
+    st.prevBassGated = bassGated;
+    st.prevMidGated = midGated;
+
+    const minBeatGapMs = Math.max(190, Math.min(340, (60000 / Math.max(60, this.params.bpm || 120)) * 0.48));
+    if (audioSensGain > 0 && bassGated > Math.max(0.15, st.bassAvg * 1.28) && flux > 0.042 && (now - st.lastBeatMs) > minBeatGapMs) {
+      st.lastBeatMs = now;
+      a.onset = Math.min(1.0, flux * 3.2);
+      a.beatPulse = Math.min(1.0, Math.max(a.beatPulse, 0.72 + a.onset * 0.28));
+    } else {
+      a.onset *= Math.exp(-dt / 0.07);
+      a.beatPulse *= Math.exp(-dt / 0.15);
+      if (a.onset < 0.002) a.onset = 0.0;
+      if (a.beatPulse < 0.002) a.beatPulse = 0.0;
+    }
+
+    // Peak-hold per band (~420ms hold, smooth falloff)
+    const updatePeak = (key, val) => {
+      if (val >= st.peakHold[key]) {
+        st.peakHold[key] = val;
+        st.peakHoldUntil[key] = now + 420;
+      } else if (now > st.peakHoldUntil[key]) {
+        st.peakHold[key] = Math.max(val, st.peakHold[key] - dt * 0.55);
+      }
+      if (st.peakHold[key] < 0.002) st.peakHold[key] = 0.0;
+      return st.peakHold[key];
+    };
+    a.peakBass = updatePeak('bass', a.bass);
+    a.peakMid = updatePeak('mid', a.mid);
+    a.peakTreble = updatePeak('treble', a.treble);
 
     if (!Array.isArray(a.spectrum16) || a.spectrum16.length !== 16) {
       a.spectrum16 = new Array(16).fill(0);
@@ -899,15 +1266,110 @@ class VisualEngine {
       const fHigh = fMin * Math.pow(fRatio, (i + 1) / 16);
       const bStart = Math.max(1, Math.min(maxBin, Math.floor(fLow / binHz)));
       const bEnd = Math.max(bStart, Math.min(maxBin, Math.ceil(fHigh / binHz)));
-      const bandVal = avgRange(bStart, bEnd);
-      const preEmphasis = 1.0 + i * 0.18;
-      a.spectrum16[i] = Math.min(1.0, Math.max(0.0, Math.pow(bandVal, 0.88) * preEmphasis * audioSens));
+      const gated = gateBand(avgRange(bStart, bEnd), 0.024);
+      let sPeak = st.specAgc[i] * Math.exp(-dt / 4.2);
+      if (gated > 0.025 && gated > sPeak) sPeak = gated;
+      sPeak = Math.max(0.24, sPeak);
+      st.specAgc[i] = sPeak;
+      const preEmphasis = 1.0 + i * 0.08;
+      const target = (audioSensGain > 0 && gated > 0)
+        ? Math.min(1.0, Math.pow(gated / sPeak, 0.88) * preEmphasis * audioSensGain)
+        : 0.0;
+      a.spectrum16[i] = envStep(a.spectrum16[i], target, 0.028, 0.20);
     }
   }
 
   // ---------------------------------------------------------------- API
   setParam(name, value) {
-    if (name in this.params) this.params[name] = value;
+    if (name === 'genMode') {
+      this.setGenMode(value);
+      return;
+    }
+    if (name in this.params) {
+      this.params[name] = value;
+      if (this.paramLerps && name in this.paramLerps) {
+        delete this.paramLerps[name];
+      }
+      if (this.renderParams && name in this.renderParams) {
+        this.renderParams[name] = value;
+      }
+    }
+  }
+
+  setParamSmooth(name, value, durationSec = 0.36) {
+    if (name === 'genMode') {
+      this.setGenMode(value);
+      return;
+    }
+    if (!(name in this.params)) return;
+    this.params[name] = value;
+    if (!this.renderParams || !(name in this.renderParams)) return;
+    const from = Number(this.renderParams[name]);
+    const to = Number(value);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || Math.abs(to - from) < 0.0005 || durationSec <= 0.01) {
+      if (this.paramLerps) delete this.paramLerps[name];
+      this.renderParams[name] = value;
+      return;
+    }
+    this.paramLerps[name] = {
+      from,
+      to,
+      elapsed: 0,
+      duration: durationSec,
+      circular: name === 'hue'
+    };
+  }
+
+  cancelParamLerp(name) {
+    if (this.paramLerps && name in this.paramLerps) {
+      delete this.paramLerps[name];
+    }
+    if (this.renderParams && name in this.renderParams && name in this.params) {
+      this.renderParams[name] = this.params[name];
+    }
+  }
+
+  setAudioMod(mods = {}) {
+    this.audioMod.displace = Number(mods.displace) || 0;
+    this.audioMod.feedback = Number(mods.feedback) || 0;
+    this.audioMod.chroma = Number(mods.chroma) || 0;
+    this.audioMod.kaleido = Number(mods.kaleido) || 0;
+  }
+
+  setGenMode(mode, durationSec = 0.35) {
+    const next = Math.max(0, Math.min(3, parseInt(mode, 10) || 0));
+    const cur = this.params.genMode | 0;
+    if (next !== cur) {
+      this.prevGenMode = cur;
+      this.params.genMode = next;
+      this.genBlendDuration = Math.max(0.05, Number(durationSec) || 0.35);
+      this.genBlend = 1.0;
+    }
+  }
+
+  setPalette(nameOrIndex, durationSec = 0.38) {
+    const map = { original: 0, cyberpunk: 1, infrared: 2, mono: 3 };
+    let nextIdx = 0;
+    if (typeof nameOrIndex === 'string') {
+      const k = nameOrIndex.toLowerCase();
+      nextIdx = map[k] !== undefined ? map[k] : (parseInt(k, 10) || 0);
+    } else {
+      nextIdx = parseInt(nameOrIndex, 10) || 0;
+    }
+    nextIdx = Math.max(0, Math.min(3, nextIdx));
+    this.params.monochrome = (nextIdx === 3);
+    if (nextIdx !== this.paletteIndex) {
+      const curBlended = this.paletteMix < 1.0 ? this.paletteIndex : this.paletteIndex;
+      this.prevPaletteIndex = curBlended;
+      this.paletteIndex = nextIdx;
+      this.paletteDuration = Math.max(0.05, Number(durationSec) || 0.38);
+      this.paletteMix = 0.0;
+    }
+  }
+
+  triggerSourceTransition(durationSec = 0.28) {
+    this.sourceFadeDuration = Math.max(0.05, Number(durationSec) || 0.28);
+    this.sourceFade = 1.0;
   }
 
   setBPM(bpm) {
@@ -968,10 +1430,54 @@ class VisualEngine {
 
       this.readAudio();
 
+      // Advance smooth parameter lerps (manual/MIDI edits already delete their lerp entry)
+      const RP = this.renderParams;
+      for (const k in this.paramLerps) {
+        const L = this.paramLerps[k];
+        L.elapsed += dt;
+        const p = Math.min(1.0, L.elapsed / L.duration);
+        const s = p * p * (3.0 - 2.0 * p);
+        if (L.circular) {
+          let diff = L.to - L.from;
+          if (diff > 0.5) diff -= 1.0;
+          if (diff < -0.5) diff += 1.0;
+          RP[k] = (L.from + diff * s + 1.0) % 1.0;
+        } else {
+          RP[k] = L.from + (L.to - L.from) * s;
+        }
+        if (p >= 1.0) {
+          RP[k] = L.to;
+          delete this.paramLerps[k];
+        }
+      }
+
+      // Advance 2D crossfade, palette blend, source crossfade, and smooth toggles
+      if (this.genBlend > 0.001) {
+        this.genBlend = Math.max(0.0, this.genBlend - dt / Math.max(0.05, this.genBlendDuration));
+      } else {
+        this.genBlend = 0.0;
+      }
+      if (this.paletteMix < 1.0) {
+        this.paletteMix = Math.min(1.0, this.paletteMix + dt / Math.max(0.05, this.paletteDuration));
+      }
+      if (this.sourceFade > 0.001) {
+        this.sourceFade = Math.max(0.0, this.sourceFade - dt / Math.max(0.05, this.sourceFadeDuration));
+      } else {
+        this.sourceFade = 0.0;
+      }
+      this.invertSmooth += ((P.invert ? 1.0 : 0.0) - this.invertSmooth) * (1.0 - Math.exp(-dt * 14.0));
+      if (Math.abs((P.invert ? 1.0 : 0.0) - this.invertSmooth) < 0.002) {
+        this.invertSmooth = P.invert ? 1.0 : 0.0;
+      }
+      this.monoSmooth += ((P.monochrome ? 1.0 : 0.0) - this.monoSmooth) * (1.0 - Math.exp(-dt * 10.0));
+      if (Math.abs((P.monochrome ? 1.0 : 0.0) - this.monoSmooth) < 0.002) {
+        this.monoSmooth = P.monochrome ? 1.0 : 0.0;
+      }
+
       // Clock: speed-controlled animation phase + BPM beat accumulator
       const bpmVal = Math.max(40, Math.min(200, Number(P.bpm) || 120));
       const bpmScale = Math.max(0.25, bpmVal / 120.0);
-      this.phase += dt * (0.1 + P.speed * 1.8) * bpmScale;
+      this.phase += dt * (0.1 + RP.speed * 1.8) * bpmScale;
       this.beatPos += dt * (bpmVal / 60.0);
 
       if (this.sourceMode === 'three') {
@@ -996,23 +1502,36 @@ class VisualEngine {
       const modKaleido = pulseActive && (T === 'kaleido' || T === 'rotate' || T === 'all');
       const modColor = pulseActive && (T === 'color' || T === 'hue' || T === 'all');
 
-      const bass = this.audio.bass * P.audioDepth;
-      const zoom = 1.0 + bass * 0.14;
-      const rot = P.mirrorAngle * Math.PI * 2 + (modKaleido ? bi * 0.42 : 0.0);
+      const sens = RP.audioDepth;
+      const bass = this.audio.bass * sens;
+      const mid = this.audio.mid * sens;
+      const treble = this.audio.treble * sens;
+      const beatPulse = (this.audio.beatPulse || 0) * Math.min(1.0, 0.35 + sens * 0.85);
+      const zoom = 1.0 + bass * 0.11 + beatPulse * 0.035;
+      const rot = RP.mirrorAngle * Math.PI * 2 + (modKaleido ? bi * 0.42 : 0.0);
       const bioDeform = (this.bioValue || 0) * 0.35;
-      const displace = Math.min(1.8, P.displace + (modDeform ? uni * 0.58 : 0.0) + bioDeform);
-      const warpScale = Math.min(1.8, P.warpScale + (modDeform ? uni * 0.45 : 0.0) + bioDeform * 0.4);
-      const hue = (P.hue + (modColor ? uni * 0.45 : 0.0)) % 1.0;
-      const chroma = Math.min(1.5, P.chroma + (modColor ? uni * 0.45 : 0.0));
-      const kaleido = Math.min(1.0, P.kaleido + (modKaleido ? uni * 0.48 : 0.0));
+      const displace = Math.min(1.8, RP.displace + (this.audioMod.displace || 0) + (modDeform ? uni * 0.58 : 0.0) + bioDeform);
+      const warpScale = Math.min(1.8, RP.warpScale + (modDeform ? uni * 0.45 : 0.0) + bioDeform * 0.4);
+      const hue = (RP.hue + (modColor ? uni * 0.45 : 0.0)) % 1.0;
+      const chroma = Math.min(1.5, RP.chroma + (this.audioMod.chroma || 0) + (modColor ? uni * 0.45 : 0.0));
+      const feedbackVal = Math.min(0.97, RP.feedback + (this.audioMod.feedback || 0));
+      const kaleido = Math.min(1.0, RP.kaleido + (this.audioMod.kaleido || 0) + (modKaleido ? uni * 0.48 : 0.0));
 
-      if (P.burst > 0.001) P.burst *= 0.86; else P.burst = 0;
+      // FPS-independent exponential decay for Flash burst
+      if (P.burst > 0.002) {
+        P.burst *= Math.exp(-dt * 8.5);
+        if (P.burst < 0.002) P.burst = 0;
+      } else {
+        P.burst = 0;
+      }
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-      // Pass 1: render the TOP chain into fboA, reading fboB as feedback.
+      const useTexFlag = ((this.sourceMode === 'media' || this.sourceMode === 'three') && this.media.ready) ? 1.0 : 0.0;
+
+      // Pass 1: render the TOP chain into fboA, reading fboB as feedback (NO ACES/vignette here).
       if (!P.freeze) {
         const { program, u } = this.main;
         gl.useProgram(program);
@@ -1027,7 +1546,8 @@ class VisualEngine {
         gl.bindTexture(gl.TEXTURE_2D, this.media.texture);
         gl.uniform1i(u.u_media, 1);
 
-        const useTexFlag = ((this.sourceMode === 'media' || this.sourceMode === 'three') && this.media.ready) ? 1.0 : 0.0;
+        const genBlendSmooth = this.genBlend * this.genBlend * (3.0 - 2.0 * this.genBlend);
+        const palMixSmooth = this.paletteMix * this.paletteMix * (3.0 - 2.0 * this.paletteMix);
 
         gl.uniform2f(u.u_res, this.canvas.width, this.canvas.height);
         gl.uniform1f(u.u_time, this.phase);
@@ -1040,41 +1560,58 @@ class VisualEngine {
           isMediaSource ? this.mediaTransform.y : 0.0
         );
         gl.uniform1f(u.u_mediaZoom, isMediaSource ? this.mediaTransform.zoom : 1.0);
+        const isThreeSource = this.sourceMode === 'three';
         gl.uniform1i(u.u_genMode, P.genMode | 0);
-        gl.uniform1f(u.u_freq, P.frequency);
-        gl.uniform1f(u.u_detail, P.detail);
+        gl.uniform1i(u.u_prevGenMode, this.prevGenMode | 0);
+        gl.uniform1f(u.u_genBlend, genBlendSmooth);
+        gl.uniform1f(u.u_paletteA, isThreeSource ? 0.0 : this.prevPaletteIndex);
+        gl.uniform1f(u.u_paletteB, isThreeSource ? 0.0 : this.paletteIndex);
+        gl.uniform1f(u.u_paletteMix, isThreeSource ? 0.0 : palMixSmooth);
+        gl.uniform1f(u.u_sourceFade, this.sourceFade);
+        gl.uniform1f(u.u_freq, RP.frequency);
+        gl.uniform1f(u.u_detail, RP.detail);
         gl.uniform1f(u.u_displace, displace);
         gl.uniform1f(u.u_warpScale, warpScale);
-        gl.uniform1f(u.u_feedback, Math.min(0.97, P.feedback));
-        gl.uniform1f(u.u_fbZoom, 0.994 - bass * 0.012);
+        gl.uniform1f(u.u_feedback, feedbackVal);
+        gl.uniform1f(u.u_fbZoom, 0.994 - bass * 0.011);
         gl.uniform1f(u.u_chroma, chroma);
-        gl.uniform1f(u.u_hue, hue);
-        gl.uniform1f(u.u_contrast, P.contrast);
+        gl.uniform1f(u.u_hue, isThreeSource ? 0.0 : hue);
+        gl.uniform1f(u.u_contrast, RP.contrast);
         gl.uniform1f(u.u_mono, P.monochrome ? 1.0 : 0.0);
         gl.uniform1f(u.u_kaleido, kaleido);
         gl.uniform1f(u.u_zoom, Math.max(0.2, zoom));
         gl.uniform1f(u.u_rot, rot);
         gl.uniform1f(u.u_burst, P.burst);
-        gl.uniform1f(u.u_beat, 0.0);
+        gl.uniform1f(u.u_beat, beatPulse);
         gl.uniform1f(u.u_invert, P.invert ? 1 : 0);
         gl.uniform1f(u.u_pixelCrt, P.pixelCrt ? 1.0 : 0.0);
         gl.uniform1f(u.u_bass, bass);
-        gl.uniform1f(u.u_mid, this.audio.mid * P.audioDepth);
-        gl.uniform1f(u.u_treble, this.audio.treble * P.audioDepth);
+        gl.uniform1f(u.u_mid, mid);
+        gl.uniform1f(u.u_treble, treble);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
 
         // swap: newest frame is now fboB
         const tmp = this.fboA; this.fboA = this.fboB; this.fboB = tmp;
       }
 
-      // Pass 2: blit the newest frame to the screen.
-      gl.useProgram(this.blit.program);
+      // Pass 2: blit the newest frame to the screen with single-pass ACES, vignette, optical Flash & smooth Invert.
+      const { program: blitProg, u: bu } = this.blit;
+      gl.useProgram(blitProg);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.fboB.texture);
-      gl.uniform1i(this.blit.u.u_tex, 0);
-      gl.uniform1f(this.blit.u.u_opacity, P.mix !== undefined ? Math.max(0.0, Math.min(1.0, Number(P.mix))) : 1.0);
+      gl.uniform1i(bu.u_tex, 0);
+      gl.uniform1f(bu.u_opacity, RP.mix !== undefined ? Math.max(0.0, Math.min(1.0, Number(RP.mix))) : 1.0);
+      gl.uniform2f(bu.u_res, this.canvas.width, this.canvas.height);
+      gl.uniform1f(bu.u_burst, P.burst);
+      gl.uniform1f(bu.u_invert, this.invertSmooth);
+      gl.uniform1f(bu.u_chroma, chroma);
+      gl.uniform1f(bu.u_beat, beatPulse);
+      gl.uniform1f(bu.u_mono, this.monoSmooth);
+      gl.uniform1f(bu.u_pixelCrt, P.pixelCrt ? 1.0 : 0.0);
+      gl.uniform1f(bu.u_time, this.phase);
+      gl.uniform1f(bu.u_useTexture, useTexFlag);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } catch (err) {
       console.warn('[VisualEngine] Frame recovered from error:', err);
@@ -1095,6 +1632,32 @@ class VisualEngine {
     this.params.monochrome = false;
     this.params.burst = 0.0;
     this.params.mix = 1.0;
+    this.paramLerps = Object.create(null);
+    Object.keys(this.renderParams).forEach((k) => {
+      this.renderParams[k] = this.params[k];
+    });
+    this.audioMod = { displace: 0, feedback: 0, chroma: 0, kaleido: 0 };
+    this.genBlend = 0.0;
+    this.paletteIndex = 0;
+    this.prevPaletteIndex = 0;
+    this.paletteMix = 1.0;
+    this.sourceFade = 0.0;
+    this.invertSmooth = 0.0;
+    this.monoSmooth = 0.0;
+    this._threeFrameParams = {
+      frequency: this.params.frequency,
+      detail: this.params.detail,
+      speed: this.params.speed,
+      audioDepth: this.params.audioDepth,
+      mirrorAngle: this.params.mirrorAngle,
+      chroma: this.params.chroma,
+      hue: this.params.hue,
+      monochrome: this.params.monochrome,
+      paletteIndex: this.paletteIndex,
+      prevPaletteIndex: this.prevPaletteIndex,
+      paletteMix: this.paletteMix,
+      bpm: this.params.bpm
+    };
     this.bioValue = 0.0;
     this.bioDelta = 0.0;
     this.phase = 0;
@@ -1116,7 +1679,7 @@ class VisualEngine {
 
     if (this.sourceMode === 'media' && this.media && this.media.el) {
       if (this.media.type === 'video' && typeof this.media.el.play === 'function' && this.media.el.paused) {
-        this.media.el.play().catch(() => {});
+        this.media.el.play().catch(() => { });
       }
       this.uploadMediaFrame(true);
     }

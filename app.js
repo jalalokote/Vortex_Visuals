@@ -9,6 +9,8 @@
 
   // --- API Base Resolution ---
   const isFileProtocol = window.location.protocol === 'file:';
+  const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i.test(window.location.hostname || '');
+  const hasLocalBackend = isFileProtocol || isLocalHost;
   const API_BASE = (isFileProtocol || !window.location.host) ? 'http://localhost:3000' : '';
 
   // --- Toast Notification System ---
@@ -347,12 +349,17 @@
         midiLed.className = status && status.connected ? 'status-led online' : 'status-led';
       }
       if (midiStatusText) {
-        midiStatusText.textContent = (status && status.message) ? status.message : 'Estado MIDI: Desconectado';
+        midiStatusText.textContent = (status && status.message) ? status.message : 'MIDI: Desconectado';
       }
-      if (midiStatusGroup) {
-        midiStatusGroup.title = status && status.connected
-          ? `Controlador USB MIDI activo: ${status.devices.join(', ')} (clic para re-escanear)`
-          : 'Sin controlador MIDI USB detectado. Conecta tu dispositivo USB y haz clic aquí.';
+      const devicesBox = document.getElementById('midiPopoverDevices');
+      if (devicesBox) {
+        if (status && !status.supported) {
+          devicesBox.textContent = 'Web MIDI no soportado (usa Chrome o Edge)';
+        } else if (status && status.connected && status.devices && status.devices.length) {
+          devicesBox.textContent = `🟢 ${status.devices.join(' · ')}`;
+        } else {
+          devicesBox.textContent = 'Sin dispositivos USB MIDI detectados';
+        }
       }
       if (midiActivityBadge && (!status || !status.connected)) {
         midiActivityBadge.hidden = true;
@@ -370,7 +377,14 @@
       }
       if (midiActivityBadge && info && info.cc !== undefined) {
         midiActivityBadge.hidden = false;
-        midiActivityBadge.textContent = `CC ${info.cc} · ${Number(info.value).toFixed(2)}`;
+        const modeTag = info.isRelative ? '∞' : '';
+        midiActivityBadge.textContent = `CC ${info.cc}${modeTag} · ${Math.round(Number(info.value) * 100)}%`;
+      }
+      const monitorEl = document.getElementById('midiMonitorReadout');
+      if (monitorEl && info && info.cc !== undefined) {
+        const tgt = info.targetLabel ? ` → ${info.targetLabel}` : '';
+        const fmt = info.formatLabel || (info.isRelative ? 'REL' : 'ABS');
+        monitorEl.textContent = `CC #${info.cc} | raw ${info.raw} | ${fmt} | ${Math.round(Number(info.value) * 100)}%${tgt}`;
       }
       // Retransmit bio-input for Web MIDI CC 80, standard CC 14..17 or active Bio mode
       if (info && info.cc !== undefined) {
@@ -390,6 +404,9 @@
     },
     onLearnAssigned: (target, cc) => {
       if (btnMidiLearn) btnMidiLearn.classList.remove('active');
+      const popLearnBtn = document.getElementById('btnMidiLearnPopover');
+      if (popLearnBtn) popLearnBtn.classList.remove('active');
+      document.body.classList.remove('midi-learn-active');
       const label = (target && (target.label || target.channelName)) || 'Parámetro';
       showToast(`🎹 MIDI CC #${cc} asignado a "${label}"`, 'cyan');
     },
@@ -403,19 +420,9 @@
       handleIncomingTdFrame(dataUri);
     }
   });
+  window.vortexMidi = midiBridge;
 
-  if (midiStatusGroup) {
-    midiStatusGroup.addEventListener('click', async () => {
-      const ok = await midiBridge.initWebMidi();
-      if (ok && midiBridge.isMidiConnected) {
-        showToast(`🎹 ${midiBridge.connectedDevices.join(', ')} conectado`, 'cyan');
-      } else {
-        showToast('🔌 Conecta un controlador MIDI por USB (Web MIDI activo)', 'warn');
-      }
-    });
-  }
-
-  // --- 🌱 BIO-INPUT (PURR DATA CC80 / NOTES) Integration ---
+  // --- 🌱 BIO-INPUT (WEB MIDI CC80 / NOTES) Integration ---
   const btnBioTo3D = document.getElementById('btnBioTo3D');
   const bioPulseLabel = document.getElementById('bioPulseLabel');
   const meterBio = document.getElementById('meterBio');
@@ -427,21 +434,13 @@
   if (btnBioTo3D) {
     btnBioTo3D.addEventListener('click', () => {
       bioTo3DEnabled = !bioTo3DEnabled;
-      if (bioTo3DEnabled) {
-        btnBioTo3D.textContent = '🌱 Bio -> Mundo 3D: ON';
-        btnBioTo3D.classList.add('active');
-        btnBioTo3D.style.borderColor = '#10b981';
-        btnBioTo3D.style.color = '#10b981';
-        btnBioTo3D.style.background = 'rgba(16,185,129,0.15)';
-        showToast('🌱 Bio -> Mundo 3D: Conectado', 'cyan', 1600);
-      } else {
-        btnBioTo3D.textContent = '🌱 Bio -> Mundo 3D: OFF';
-        btnBioTo3D.classList.remove('active');
-        btnBioTo3D.style.borderColor = 'rgba(255,255,255,0.2)';
-        btnBioTo3D.style.color = 'rgba(255,255,255,0.5)';
-        btnBioTo3D.style.background = 'transparent';
-        showToast('🌱 Bio -> Mundo 3D: Desconectado', 'amber', 1600);
-      }
+      btnBioTo3D.classList.toggle('active', bioTo3DEnabled);
+      btnBioTo3D.textContent = bioTo3DEnabled ? '🌱 Bio → 3D: ON' : '🌱 Bio → 3D: OFF';
+      showToast(
+        bioTo3DEnabled ? '🌱 Bio → Mundo 3D: Conectado' : '🌱 Bio → Mundo 3D: Desconectado',
+        bioTo3DEnabled ? 'cyan' : 'warn',
+        1600
+      );
     });
   }
 
@@ -460,10 +459,10 @@
     bioPulse = val;
 
     if (bioPulseLabel) {
-      bioPulseLabel.textContent = `🌱 Bio-Pulso: ${bioPulse.toFixed(2)}`;
+      bioPulseLabel.textContent = bioPulse.toFixed(2);
     }
     if (meterBio) {
-      meterBio.style.width = `${Math.round(bioPulse * 100)}%`;
+      meterBio.style.transform = `scaleX(${bioPulse.toFixed(3)})`;
     }
 
     if (bioTo3DEnabled && visualEngine) {
@@ -482,10 +481,10 @@
     lastBioPulseRaw = bioPulse;
 
     if (bioPulseLabel) {
-      bioPulseLabel.textContent = `🌱 Bio-Pulso: ${bioPulse.toFixed(2)}`;
+      bioPulseLabel.textContent = bioPulse.toFixed(2);
     }
     if (meterBio) {
-      meterBio.style.width = `${Math.round(bioPulse * 100)}%`;
+      meterBio.style.transform = `scaleX(${bioPulse.toFixed(3)})`;
     }
 
     if (bioTo3DEnabled && visualEngine) {
@@ -504,31 +503,31 @@
 
   // Native Web MIDI Note & CC integration (WebSockets removed)
 
-  // --- Instantiate 12 Hardware Rotary Knobs (CC 1 to CC 12 mounted across Sections A, B, C, E) ---
+  // --- Instantiate 14 Hardware Rotary Knobs (CC 1 to CC 14) ---
   const knobDefinitions = [
-    // SECCIÓN B (Pestaña Generadores WebGL & Mundos 3D Three.js)
+    // 01 · GENERADOR (WebGL & Mundos 3D Three.js)
     { parent: rackGen, id: 'frequency', label: 'FREQ', defaultChannel: 'k1_freq', category: 'gen', min: 0.1, max: 1.0, value: 0.35, cc: 1 },
     { parent: rackGen, id: 'detail', label: 'DETAIL', defaultChannel: 'k2_detail', category: 'gen', min: 0.0, max: 1.0, value: 0.50, cc: 2 },
     { parent: rackGen, id: 'speed', label: 'SPEED', defaultChannel: 'k3_speed', category: 'gen', min: 0.0, max: 1.0, value: 0.40, cc: 3 },
-    { parent: rackGen, id: 'camOrbit', label: 'CAM ORBIT', defaultChannel: 'k13_cam_orbit', category: 'gen', min: 0, max: 360, step: 1, value: 180, unit: '°', cc: 13 },
-    { parent: rackGen, id: 'camZoom', label: 'CAM ZOOM', defaultChannel: 'k14_cam_zoom', category: 'gen', min: 0, max: 100, step: 1, value: 58, unit: '%', cc: 14 },
+    { parent: rackGen, id: 'camOrbit', label: 'ORBIT', defaultChannel: 'k13_cam_orbit', category: 'gen', min: 0, max: 360, step: 1, value: 180, unit: '°', cc: 13 },
+    { parent: rackGen, id: 'camZoom', label: 'ZOOM', defaultChannel: 'k14_cam_zoom', category: 'gen', min: 0, max: 100, step: 1, value: 58, unit: '%', cc: 14 },
 
-    // SECCIÓN A (Audio & Reactividad)
-    { parent: rackAudio, id: 'audioDepth', label: 'AUDIO SENS', defaultChannel: 'k6_audio', category: 'mod', min: 0.0, max: 1.0, value: 0.50, cc: 6 },
+    // AUDIO & REACTIVIDAD
+    { parent: rackAudio, id: 'audioDepth', label: 'SENS', defaultChannel: 'k6_audio', category: 'mod', min: 0.0, max: 1.0, value: 0.50, cc: 6 },
 
-    // SECCIÓN C (FX — Espacio / Deformación)
+    // 02 · DEFORMACIÓN
     { parent: rackFxSpace, id: 'displace', label: 'DISPLACE', defaultChannel: 'k4_displace', category: 'mod', min: 0.0, max: 1.0, value: 0.15, cc: 4 },
-    { parent: rackFxSpace, id: 'warpScale', label: 'WARP FRQ', defaultChannel: 'k5_warp', category: 'mod', min: 0.1, max: 1.0, value: 0.45, cc: 5 },
+    { parent: rackFxSpace, id: 'warpScale', label: 'WARP', defaultChannel: 'k5_warp', category: 'mod', min: 0.1, max: 1.0, value: 0.45, cc: 5 },
     { parent: rackFxSpace, id: 'kaleido', label: 'KALEIDO', defaultChannel: 'k10_kaleido', category: 'fx', min: 0.0, max: 1.0, value: 0.0, cc: 10 },
     { parent: rackFxSpace, id: 'mirrorAngle', label: 'ANGLE', defaultChannel: 'k11_angle', category: 'fx', min: 0.0, max: 360, step: 1, value: 0.0, unit: '°', cc: 11 },
 
-    // SECCIÓN C (FX — Color / Estela)
+    // 03 · COLOR & FEEDBACK
     { parent: rackFxColor, id: 'feedback', label: 'FEEDBACK', defaultChannel: 'k7_feedback', category: 'col', min: 0.0, max: 0.96, value: 0.45, cc: 7 },
     { parent: rackFxColor, id: 'chroma', label: 'CHROMA', defaultChannel: 'k8_chroma', category: 'col', min: 0.0, max: 1.0, value: 0.20, cc: 8 },
-    { parent: rackFxColor, id: 'hue', label: 'HUE ROT', defaultChannel: 'k9_hue', category: 'col', min: 0.0, max: 360, step: 1, value: 0.0, unit: '°', cc: 9 },
+    { parent: rackFxColor, id: 'hue', label: 'HUE', defaultChannel: 'k9_hue', category: 'col', min: 0.0, max: 360, step: 1, value: 0.0, unit: '°', cc: 9 },
 
-    // SECCIÓN E (Reloj Maestro & Tempo)
-    { parent: rackTempo, id: 'bpm', label: 'TEMPO', defaultChannel: 'k12_bpm', category: 'fx', min: 40, max: 200, step: 1, value: 120, unit: 'BPM', cc: 12 }
+    // 04 · SECUENCIADOR (Tempo Maestro)
+    { parent: rackTempo, id: 'bpm', label: 'BPM', defaultChannel: 'k12_bpm', category: 'fx', min: 40, max: 200, step: 1, value: 120, unit: 'BPM', cc: 12 }
   ];
 
   const knobs = {};
@@ -564,11 +563,16 @@
         } else if (def.id === 'camZoom') {
           if (visualEngine) visualEngine.setThreeCameraZoom(normVal);
         } else if (visualEngine) {
-          visualEngine.setParam(def.id, normVal);
+          // Smooth lerp ONLY for Cue/Preset changes; manual/MIDI cancels lerp immediately
+          if (source === 'scene' && typeof visualEngine.setParamSmooth === 'function') {
+            visualEngine.setParamSmooth(def.id, normVal, 0.36);
+          } else {
+            visualEngine.setParam(def.id, normVal);
+          }
           if (def.id === 'mirrorAngle' && visualEngine.threeEngine && typeof visualEngine.threeEngine.setMorphAngle === 'function') {
             visualEngine.threeEngine.setMorphAngle(normVal);
           }
-          if (def.id === 'chroma' && normVal > 0.02) {
+          if (def.id === 'chroma' && normVal > 0.02 && source !== 'scene') {
             visualEngine.params.monochrome = false;
           }
         }
@@ -604,9 +608,11 @@
         if (midiBridge) {
           clearWaitingMidiLearnButton();
           midiBridge.armKnobForMidi(instance, forceDirect);
-          if (btnMidiLearn) {
-            btnMidiLearn.classList.toggle('active', Boolean(midiBridge.isMidiLearnActive));
-          }
+          const isLearn = Boolean(midiBridge.isMidiLearnActive);
+          if (btnMidiLearn) btnMidiLearn.classList.toggle('active', isLearn);
+          const popLearnBtn = document.getElementById('btnMidiLearnPopover');
+          if (popLearnBtn) popLearnBtn.classList.toggle('active', isLearn);
+          document.body.classList.toggle('midi-learn-active', isLearn);
           if (instance.isArmedForMidi) {
             showToast(`🎹 Mueve un control CC en tu hardware MIDI para asignar a "${instance.label}"`, 'warn', 2200);
           }
@@ -947,11 +953,12 @@
     // Smooth decay for Bio-Pulso (Purr Data CC 80 / MIDI Notes)
     if (typeof bioPulse === 'number' && bioPulse > 0.001) {
       bioPulse = Math.max(0.0, bioPulse - deltaTime * 0.85);
+      if (bioPulse <= 0.001) bioPulse = 0.0;
       if (bioPulseLabel) {
-        bioPulseLabel.textContent = `🌱 Bio-Pulso: ${bioPulse.toFixed(2)}`;
+        bioPulseLabel.textContent = bioPulse.toFixed(2);
       }
       if (meterBio) {
-        meterBio.style.width = `${Math.round(bioPulse * 100)}%`;
+        meterBio.style.transform = `scaleX(${bioPulse.toFixed(3)})`;
       }
       if (typeof bioTo3DEnabled !== 'undefined' && bioTo3DEnabled && visualEngine) {
         if (typeof visualEngine.setBioInput === 'function') {
@@ -1010,12 +1017,22 @@
     let rawBass = 0;
     let rawMid = 0;
     let rawTreble = 0;
+    let beatPulse = 0;
+    let onset = 0;
+    let peakBass = 0;
+    let peakMid = 0;
+    let peakTreble = 0;
     let spectrum16 = [];
     if (visualEngine && visualEngine.audio && visualEngine.audio.active) {
       visualEngine.readAudio(audioSens);
       rawBass = visualEngine.audio.bass || 0;
       rawMid = visualEngine.audio.mid || 0;
       rawTreble = visualEngine.audio.treble || 0;
+      beatPulse = visualEngine.audio.beatPulse || 0;
+      onset = visualEngine.audio.onset || 0;
+      peakBass = visualEngine.audio.peakBass || 0;
+      peakMid = visualEngine.audio.peakMid || 0;
+      peakTreble = visualEngine.audio.peakTreble || 0;
       spectrum16 = Array.isArray(visualEngine.audio.spectrum16) ? visualEngine.audio.spectrum16 : [];
     }
 
@@ -1024,6 +1041,7 @@
         bass: rawBass,
         mid: rawMid,
         treble: rawTreble,
+        beatPulse,
         spectrum16
       });
     }
@@ -1032,9 +1050,30 @@
     const midNorm = Math.min(1, rawMid);
     const trebleNorm = Math.min(1, rawTreble);
 
-    if (meterBass) meterBass.style.transform = `scaleX(${bassNorm.toFixed(3)})`;
-    if (meterMid) meterMid.style.transform = `scaleX(${midNorm.toFixed(3)})`;
-    if (meterTreble) meterTreble.style.transform = `scaleX(${trebleNorm.toFixed(3)})`;
+    if (meterBass) {
+      meterBass.style.transform = `scaleX(${bassNorm.toFixed(3)})`;
+      if (meterBass.parentElement) {
+        meterBass.parentElement.style.setProperty('--peak-pos', `${(Math.min(1, peakBass) * 100).toFixed(1)}%`);
+        meterBass.parentElement.classList.toggle('has-peak', peakBass > 0.015);
+        meterBass.parentElement.classList.toggle('is-hot', bassNorm > 0.82);
+      }
+    }
+    if (meterMid) {
+      meterMid.style.transform = `scaleX(${midNorm.toFixed(3)})`;
+      if (meterMid.parentElement) {
+        meterMid.parentElement.style.setProperty('--peak-pos', `${(Math.min(1, peakMid) * 100).toFixed(1)}%`);
+        meterMid.parentElement.classList.toggle('has-peak', peakMid > 0.015);
+        meterMid.parentElement.classList.toggle('is-hot', midNorm > 0.82);
+      }
+    }
+    if (meterTreble) {
+      meterTreble.style.transform = `scaleX(${trebleNorm.toFixed(3)})`;
+      if (meterTreble.parentElement) {
+        meterTreble.parentElement.style.setProperty('--peak-pos', `${(Math.min(1, peakTreble) * 100).toFixed(1)}%`);
+        meterTreble.parentElement.classList.toggle('has-peak', peakTreble > 0.015);
+        meterTreble.parentElement.classList.toggle('is-hot', trebleNorm > 0.82);
+      }
+    }
     if (valBass) valBass.textContent = rawBass.toFixed(2);
     if (valMid) valMid.textContent = rawMid.toFixed(2);
     if (valTreble) valTreble.textContent = rawTreble.toFixed(2);
@@ -1046,55 +1085,56 @@
         const baseChroma = knobs['chroma'] ? knobs['chroma'].getNormalized() : 0.2;
         const baseKaleido = knobs['kaleido'] ? knobs['kaleido'].getNormalized() : 0.0;
 
-        visualEngine.setParam(
-          'displace',
-          audioMatrix.bass ? Math.min(1.0, baseDisplace + rawBass * audioSens * 0.45) : baseDisplace
-        );
-        visualEngine.setParam(
-          'feedback',
-          audioMatrix.mid ? Math.min(0.96, baseFeedback + rawMid * audioSens * 0.28) : baseFeedback
-        );
-        visualEngine.setParam(
-          'chroma',
-          audioMatrix.mid ? Math.min(1.0, baseChroma + rawMid * audioSens * 0.35) : baseChroma
-        );
-        if (audioMatrix.treble) {
-          visualEngine.setParam('kaleido', Math.min(1.0, baseKaleido + rawTreble * audioSens * 0.3));
-          if (rawTreble * audioSens > 0.38 && now - lastTrebleBurstTime > 260) {
-            lastTrebleBurstTime = now;
-            visualEngine.triggerBurst();
-          }
-        } else {
-          visualEngine.setParam('kaleido', baseKaleido);
+        const dispOffset = audioMatrix.bass ? Math.max(0, Math.min(1.0, baseDisplace + rawBass * audioSens * 0.42) - baseDisplace) : 0;
+        const fbOffset = audioMatrix.mid ? Math.max(0, Math.min(0.96, baseFeedback + rawMid * audioSens * 0.24) - baseFeedback) : 0;
+        const chromaOffset = audioMatrix.mid ? Math.max(0, Math.min(1.0, baseChroma + rawMid * audioSens * 0.30) - baseChroma) : 0;
+        const kalOffset = audioMatrix.treble ? Math.max(0, Math.min(1.0, baseKaleido + rawTreble * audioSens * 0.26) - baseKaleido) : 0;
+
+        if (typeof visualEngine.setAudioMod === 'function') {
+          visualEngine.setAudioMod({
+            displace: dispOffset,
+            feedback: fbOffset,
+            chroma: chromaOffset,
+            kaleido: kalOffset
+          });
         }
+        if (audioMatrix.treble && rawTreble * audioSens > 0.44 && onset > 0.22 && now - lastTrebleBurstTime > 320) {
+          lastTrebleBurstTime = now;
+          visualEngine.triggerBurst();
+        }
+      } else if (!autoShowEnabled && typeof visualEngine.setAudioMod === 'function') {
+        visualEngine.setAudioMod({ displace: 0, feedback: 0, chroma: 0, kaleido: 0 });
       }
     }
 
     // 🚀 AUTO-SHOW ENGINE: Continuous energy adaptation (Intro/Break -> Verso -> Coro/Drop)
     if (autoShowEnabled) {
+      if (visualEngine && typeof visualEngine.setAudioMod === 'function') {
+        visualEngine.setAudioMod({ displace: 0, feedback: 0, chroma: 0, kaleido: 0 });
+      }
       const instantEnergy = rawBass * 0.48 + rawMid * 0.32 + rawTreble * 0.20;
-      autoShowEnergy = autoShowEnergy * 0.84 + instantEnergy * 0.16;
-      const bassTransient = (rawBass - prevKickBass) > 0.11 && rawBass > 0.52;
+      autoShowEnergy = autoShowEnergy * 0.86 + instantEnergy * 0.14;
+      const bassTransient = (onset > 0.32 && rawBass > 0.48) || ((rawBass - prevKickBass) > 0.11 && rawBass > 0.52);
       const nextBand = (autoShowEnergy >= 0.45 || bassTransient)
         ? 'high'
         : (autoShowEnergy >= 0.15 ? 'mid' : 'low');
 
-      if (activeEngine === 'webgl' && visualEngine) {
+      if (activeEngine === 'webgl' && visualEngine && typeof visualEngine.setParamSmooth === 'function') {
         if (nextBand === 'low') {
-          visualEngine.setParam('displace', 0.08 + rawBass * 0.06);
-          visualEngine.setParam('feedback', 0.28 + rawMid * 0.12);
-          visualEngine.setParam('chroma', 0.12);
-          visualEngine.setParam('kaleido', 0.0);
+          visualEngine.setParamSmooth('displace', 0.08 + rawBass * 0.06, 0.24);
+          visualEngine.setParamSmooth('feedback', 0.28 + rawMid * 0.12, 0.24);
+          visualEngine.setParamSmooth('chroma', 0.12, 0.24);
+          visualEngine.setParamSmooth('kaleido', 0.0, 0.24);
         } else if (nextBand === 'mid') {
-          visualEngine.setParam('displace', Math.min(0.75, 0.20 + rawBass * 0.28));
-          visualEngine.setParam('feedback', Math.min(0.85, 0.45 + rawMid * 0.25));
-          visualEngine.setParam('chroma', Math.min(0.85, 0.32 + rawMid * 0.30));
-          visualEngine.setParam('kaleido', Math.min(0.45, rawTreble * 0.30));
+          visualEngine.setParamSmooth('displace', Math.min(0.75, 0.20 + rawBass * 0.28), 0.22);
+          visualEngine.setParamSmooth('feedback', Math.min(0.85, 0.45 + rawMid * 0.25), 0.22);
+          visualEngine.setParamSmooth('chroma', Math.min(0.85, 0.32 + rawMid * 0.30), 0.22);
+          visualEngine.setParamSmooth('kaleido', Math.min(0.45, rawTreble * 0.30), 0.22);
         } else {
-          visualEngine.setParam('displace', Math.min(1.0, 0.40 + rawBass * 0.50));
-          visualEngine.setParam('feedback', Math.min(0.95, 0.66 + rawMid * 0.26));
-          visualEngine.setParam('chroma', Math.min(1.0, 0.62 + rawTreble * 0.35));
-          visualEngine.setParam('kaleido', Math.min(1.0, 0.42 + rawTreble * 0.45));
+          visualEngine.setParamSmooth('displace', Math.min(1.0, 0.40 + rawBass * 0.50), 0.18);
+          visualEngine.setParamSmooth('feedback', Math.min(0.95, 0.66 + rawMid * 0.26), 0.18);
+          visualEngine.setParamSmooth('chroma', Math.min(1.0, 0.62 + rawTreble * 0.35), 0.18);
+          visualEngine.setParamSmooth('kaleido', Math.min(1.0, 0.42 + rawTreble * 0.45), 0.18);
         }
       }
 
@@ -1289,7 +1329,7 @@
   ];
 
   const genModeNames = ['Fluid', 'Vortex', 'Rings', 'Geo'];
-  const threeWorldNames = ['Aquarium 3D', 'Endless Drive 3D', 'Bio-Terra 3D', 'Catedral / LiDAR 3D'];
+  const threeWorldNames = ['Aquarium 3D', 'Endless Drive 3D', 'Bio-Terra 3D', 'Odisea Espacial (Cosmos)'];
   let currentVideoElement = null;
   let currentSourceSnapshot = { kind: 'generator', genMode: 0, tdPaletteId: 'td_pal_reaction', sampleId: null, sourceName: 'Gen: Fluid' };
 
@@ -1333,7 +1373,7 @@
     }
     if (btnGenerativeMode) {
       btnGenerativeMode.classList.toggle('active', isActiveGen);
-      btnGenerativeMode.textContent = isActiveGen ? '⚡ Generador: ON' : '⚡ Generador: OFF';
+      btnGenerativeMode.textContent = isActiveGen ? '⚡ ON' : '⚡ OFF';
     }
   }
 
@@ -1869,6 +1909,7 @@
   }
 
   async function uploadFileForTouchDesigner(file, mediaType, sendToTdNow = true) {
+    if (!hasLocalBackend) return null;
     try {
       const activateParam = sendToTdNow ? 'true' : 'false';
       const res = await fetch(`${API_BASE}/api/upload?activate=${activateParam}`, {
@@ -2243,7 +2284,7 @@
     if (btnGenerativeMode) btnGenerativeMode.hidden = isTdMode;
     if (btnCamera) btnCamera.hidden = isTdMode;
     if (btnUpload) {
-      btnUpload.textContent = isTdMode ? '📁 Subir Archivo TD' : '📁 Subir Imagen / Video';
+      btnUpload.textContent = isTdMode ? '📁 Subir TD' : '📁 Subir';
     }
 
     if (tdInspectorBar) tdInspectorBar.hidden = !isTdMode;
@@ -2251,11 +2292,11 @@
     if (tdPaletteLibrarySection) tdPaletteLibrarySection.hidden = !isTdMode;
     if (tdMediaBadgePill) tdMediaBadgePill.hidden = !isTdMode;
     if (localLibraryLabel) {
-      localLibraryLabel.textContent = isTdMode ? 'BIBLIOTECA MEDIA HD' : 'Medios y Muestras';
+      localLibraryLabel.textContent = isTdMode ? 'Biblioteca Media HD' : 'Galería y Muestras';
     }
     if (fxKnobsTag) fxKnobsTag.textContent = isTdMode ? 'TOP · DISPLACE' : 'DISPLACE · KALEIDO';
-    if (moduleShowBadge) moduleShowBadge.textContent = isTdMode ? '[03 · TEMPO]' : '[04 · SEQUENCER]';
-    if (moduleTitleShow) moduleTitleShow.textContent = isTdMode ? '3. MASTER / LFO SYNC' : 'SHOW';
+    if (moduleShowBadge) moduleShowBadge.textContent = isTdMode ? '03' : '04';
+    if (moduleTitleShow) moduleTitleShow.textContent = isTdMode ? 'Tempo' : 'Secuenciador';
     if (fxModuleTag) fxModuleTag.textContent = isTdMode ? 'CHOP · CLOCK' : 'CLOCK · 8 SCENES';
 
     // When entering TD mode, automatically stop Auto-Show & Show Sequencer so it never blacks out TD
@@ -2298,7 +2339,7 @@
     }
     if (btnPulseToggle) {
       btnPulseToggle.classList.remove('active');
-      btnPulseToggle.textContent = '⚡ Pulse: OFF';
+      btnPulseToggle.textContent = '⚡ Pulso';
     }
     if (btnInvert) {
       btnInvert.classList.remove('active');
@@ -2328,7 +2369,7 @@
     if (tdDeckCanvas) tdDeckCanvas.hidden = true;
     if (tdLiveImage) tdLiveImage.classList.remove('active');
     if (glCanvas) glCanvas.style.display = 'block';
-    if (engineLabel) engineLabel.textContent = 'WebGL Standalone';
+    if (engineLabel) engineLabel.textContent = 'WebGL';
     if (engineLed) engineLed.className = 'status-led online';
     if (tdModal) tdModal.hidden = true;
     if (visualEngine) {
@@ -2356,7 +2397,7 @@
     if (btnEngineWebGL) btnEngineWebGL.classList.remove('active');
     if (tdInspectorBar) tdInspectorBar.hidden = false;
     if (tdModal) tdModal.hidden = true;
-    if (engineLabel) engineLabel.textContent = 'TD LIVE CONTROLLER MODE';
+    if (engineLabel) engineLabel.textContent = 'TD Live';
     if (engineLed) engineLed.className = 'status-led online';
     if (fpsReadout) fpsReadout.textContent = 'TX LIVE';
 
@@ -2393,6 +2434,7 @@
   }
 
   async function checkTouchDesignerConnection() {
+    if (!hasLocalBackend) return false;
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 1600);
@@ -2692,7 +2734,7 @@
     }
     if (btnAudioMic) {
       btnAudioMic.classList.remove('active');
-      btnAudioMic.textContent = '🎙️ Activar Entrada Live';
+      btnAudioMic.textContent = '🎙️ Live';
     }
   }
 
@@ -2700,7 +2742,7 @@
     const isLiveDeviceActive = Boolean(active && mode === 'device');
     if (btnAudioMic) {
       btnAudioMic.classList.toggle('active', isLiveDeviceActive);
-      btnAudioMic.textContent = isLiveDeviceActive ? '🎙️ Entrada Live: ON' : '🎙️ Activar Entrada Live';
+      btnAudioMic.textContent = isLiveDeviceActive ? '🎙️ Live: ON' : '🎙️ Live';
     }
     if (btnLoadAudio) btnLoadAudio.classList.toggle('active', active && mode === 'file');
     if (audioLed) audioLed.className = active ? 'status-led online' : 'status-led';
@@ -2750,9 +2792,8 @@
       }
     }
     if (audioTrackName) {
-      const label = hasFile ? ((visualEngine && visualEngine.audio.fileName) || 'Pista Local') : 'Sin pista cargada';
+      const label = hasFile ? ((visualEngine && visualEngine.audio.fileName) || 'Pista Local') : 'Sin pista';
       audioTrackName.textContent = label;
-      audioTrackName.title = label;
     }
   }
 
@@ -2789,7 +2830,7 @@
     if (btnAudioThru) {
       btnAudioThru.classList.toggle('active', activeThru);
       btnAudioThru.setAttribute('aria-pressed', String(activeThru));
-      btnAudioThru.textContent = activeThru ? '🔊 Thru: ON' : '🔊 Monitorear Audio (Thru)';
+      btnAudioThru.textContent = activeThru ? '🔊 Thru: ON' : '🔊 Thru';
     }
     if (notify) {
       showToast(
@@ -2954,7 +2995,11 @@
         } else {
           trackEl.pause();
           visualEngine.audio.active = false;
-          visualEngine.audio.bass = visualEngine.audio.mid = visualEngine.audio.treble = 0;
+          if (typeof visualEngine._resetAudioEnvelopeState === 'function') {
+            visualEngine._resetAudioEnvelopeState();
+          } else {
+            visualEngine.audio.bass = visualEngine.audio.mid = visualEngine.audio.treble = 0;
+          }
           syncAudioHudState({ active: false, mode: 'file' });
         }
       } catch (e) {
@@ -3065,6 +3110,8 @@
       clearWaitingMidiLearnButton();
       midiBridge.toggleMidiLearn(false);
       if (btnMidiLearn) btnMidiLearn.classList.remove('active');
+      const popLearnBtn = document.getElementById('btnMidiLearnPopover');
+      if (popLearnBtn) popLearnBtn.classList.remove('active');
       refreshMidiNoteBadges();
 
       const mappedBtn = document.getElementById(targetId);
@@ -3098,6 +3145,20 @@
     if (!btn) return;
     if (
       btn === btnMidiLearn ||
+      btn.id === 'midiStatusGroup' ||
+      btn.id === 'btnToggleTooltips' ||
+      btn.id === 'btnToggleLeftDock' ||
+      btn.id === 'btnToggleCueEditor' ||
+      btn.id === 'btnToggleHUD' ||
+      btn.id === 'btnFullscreen' ||
+      btn.id === 'btnResetVisuals' ||
+      btn.id === 'btnEngineWebGL' ||
+      btn.id === 'btnEngineTD' ||
+      btn.hasAttribute('data-theme-btn') ||
+      btn.closest('.hud-popover') ||
+      btn.classList.contains('dock-tab-btn') ||
+      btn.classList.contains('dock-collapse-btn') ||
+      btn.classList.contains('popover-close-btn') ||
       btn.classList.contains('param-learn-btn') ||
       btn.classList.contains('panel-collapse-btn') ||
       btn.classList.contains('modal-close-btn') ||
@@ -3127,20 +3188,24 @@
     }
   }, true);
 
+  function handleGlobalMidiLearnToggle() {
+    const active = midiBridge.toggleMidiLearn();
+    if (btnMidiLearn) btnMidiLearn.classList.toggle('active', active);
+    const popLearnBtn = document.getElementById('btnMidiLearnPopover');
+    if (popLearnBtn) popLearnBtn.classList.toggle('active', active);
+    if (!active) {
+      clearWaitingMidiLearnButton();
+    }
+    showToast(
+      active
+        ? '🎹 MIDI Learn activo: haz clic en cualquier perilla, slider o CUE y mueve tu controlador MIDI'
+        : 'MIDI Learn finalizado',
+      'warn'
+    );
+  }
+
   if (btnMidiLearn) {
-    btnMidiLearn.addEventListener('click', () => {
-      const active = midiBridge.toggleMidiLearn();
-      btnMidiLearn.classList.toggle('active', active);
-      if (!active) {
-        clearWaitingMidiLearnButton();
-      }
-      showToast(
-        active
-          ? '🎹 MIDI Learn activo: haz clic en cualquier perilla, botón "Learn" de slider o Cue y mueve tu controlador MIDI'
-          : 'MIDI Learn finalizado',
-        'warn'
-      );
-    });
+    btnMidiLearn.addEventListener('click', handleGlobalMidiLearnToggle);
   }
 
   // --- Sub-Action Buttons (WebGL + TouchDesigner Trigger Routing) ---
@@ -3187,7 +3252,7 @@
       if (engine3d) engine3d.setAutoFlight(nextState);
       btnAutoFlight3d.classList.toggle('active', nextState);
       btnAutoFlight3d.setAttribute('aria-pressed', String(nextState));
-      btnAutoFlight3d.textContent = nextState ? '🚀 Auto-Viaje 3D: ON' : '🚀 Auto-Viaje 3D: OFF';
+      btnAutoFlight3d.textContent = nextState ? '🚀 Auto-Cám' : '🎮 Manual';
       showToast(
         nextState
           ? '🚀 Auto-Viaje 3D activado (combinado con WASD + Mouse + MIDI)'
@@ -3204,35 +3269,39 @@
       btn.classList.add('active');
       const palette = btn.getAttribute('data-col');
 
+      if (visualEngine && typeof visualEngine.setPalette === 'function') {
+        visualEngine.setPalette(palette, 0.38);
+      }
+
       if (palette === 'original') {
         if (visualEngine) visualEngine.params.monochrome = false;
-        knobs['chroma']?.setValue(0.0, true, 'ui');
-        knobs['hue']?.setValue(0, true, 'ui');
-        knobs['feedback']?.setValue(0.0, true, 'ui');
+        knobs['chroma']?.setValue(0.12, true, 'scene');
+        knobs['hue']?.setValue(0, true, 'scene');
+        knobs['feedback']?.setValue(0.25, true, 'scene');
         if (midiBridge) {
           midiBridge.sendTdTrigger({ id: 'color_original', action: 'color_original', state: true, value: 1 });
         }
       } else if (palette === 'cyberpunk') {
         if (visualEngine) visualEngine.params.monochrome = false;
-        knobs['chroma']?.setValue(0.75, true, 'ui');
-        knobs['hue']?.setValue(290, true, 'ui');
-        knobs['feedback']?.setValue(0.55, true, 'ui');
+        knobs['chroma']?.setValue(0.55, true, 'scene');
+        knobs['hue']?.setValue(0, true, 'scene');
+        knobs['feedback']?.setValue(0.50, true, 'scene');
         if (midiBridge) {
           midiBridge.sendTdTrigger({ id: 'color_cyberpunk', action: 'color_cyberpunk', state: true, value: 1 });
         }
       } else if (palette === 'infrared') {
         if (visualEngine) visualEngine.params.monochrome = false;
-        knobs['chroma']?.setValue(0.95, true, 'ui');
-        knobs['hue']?.setValue(140, true, 'ui');
-        knobs['feedback']?.setValue(0.35, true, 'ui');
+        knobs['chroma']?.setValue(0.62, true, 'scene');
+        knobs['hue']?.setValue(0, true, 'scene');
+        knobs['feedback']?.setValue(0.38, true, 'scene');
         if (midiBridge) {
           midiBridge.sendTdTrigger({ id: 'color_infrared', action: 'color_infrared', state: true, value: 1 });
         }
       } else if (palette === 'mono') {
         if (visualEngine) visualEngine.params.monochrome = true;
-        knobs['chroma']?.setValue(0.0, true, 'ui');
-        knobs['hue']?.setValue(0, true, 'ui');
-        knobs['feedback']?.setValue(0.25, true, 'ui');
+        knobs['chroma']?.setValue(0.0, true, 'scene');
+        knobs['hue']?.setValue(0, true, 'scene');
+        knobs['feedback']?.setValue(0.28, true, 'scene');
         if (midiBridge) {
           midiBridge.sendTdTrigger({ id: 'color_mono', action: 'color_mono', state: true, value: 1 });
         }
@@ -3322,7 +3391,7 @@
     btnPulseToggle.addEventListener('click', () => {
       pulseEnabled = !pulseEnabled;
       btnPulseToggle.classList.toggle('active', pulseEnabled);
-      btnPulseToggle.textContent = pulseEnabled ? '⚡ Pulse: ON' : '⚡ Pulse: OFF';
+      btnPulseToggle.textContent = pulseEnabled ? '⚡ Pulso: ON' : '⚡ Pulso';
       if (visualEngine) {
         visualEngine.setPulseEnabled(pulseEnabled);
       }
@@ -3403,9 +3472,9 @@
 
   // Pulse Modulation Target Cycle (Deformar / Caleido / Color — sin parpadeo de brillo)
   const lfoTargets = [
-    { label: '🎯 Pulso: Deformar', value: 'deform' },
-    { label: '🎯 Pulso: Caleido', value: 'kaleido' },
-    { label: '🎯 Pulso: Color', value: 'color' }
+    { label: '🎯 Deformar', value: 'deform' },
+    { label: '🎯 Caleido', value: 'kaleido' },
+    { label: '🎯 Color', value: 'color' }
   ];
   let currentLfoTargetIdx = 0;
   if (btnLfoTarget) {
@@ -3445,9 +3514,15 @@
   }
 
   // Flash Burst
+  let burstPadTimer = null;
   if (btnBurstFlash) {
     btnBurstFlash.addEventListener('click', () => {
       if (visualEngine) visualEngine.triggerBurst();
+      btnBurstFlash.classList.add('is-firing');
+      if (burstPadTimer) clearTimeout(burstPadTimer);
+      burstPadTimer = setTimeout(() => {
+        btnBurstFlash.classList.remove('is-firing');
+      }, 220);
       emitTdTriggerForButton(btnBurstFlash, true);
     });
   }
@@ -3536,11 +3611,11 @@
     },
     {
       name: 'Clímax',
-      sourceName: '3D: Potree LiDAR 3D',
+      sourceName: '3D: Cosmos 3D',
       duration: 32,
       durationUnit: 'beats',
       kineticText: '',
-      source: { kind: 'three', threeWorld: 3, genMode: 3, tdPaletteId: 'td_pal_voronoi', sampleId: null, sourceName: '3D: Potree LiDAR 3D' },
+      source: { kind: 'three', threeWorld: 3, genMode: 3, tdPaletteId: 'td_pal_voronoi', sampleId: null, sourceName: '3D: Cosmos 3D' },
       knobs: { frequency: 0.78, detail: 0.82, speed: 0.68, displace: 0.28, warpScale: 0.65, audioDepth: 0.85, feedback: 0.54, chroma: 0.65, hue: 280, kaleido: 0.0, mirrorAngle: 0 },
       color: 'original',
       pads: { freeze: false, invert: false, pixelCrt: false, pulse: true }
@@ -3655,7 +3730,7 @@
       const sample = sampleMediaList.find(s => s.id === src.sampleId);
       candidate = sample ? (sample.thumb || sample.file) : null;
     } else if (src.kind === 'api_video') {
-      candidate = src.thumb || 'media/thumbs/tunnel.svg';
+      candidate = src.thumb || 'media/thumbs/city.jpg';
     } else if (isCustomMediaSource(src)) {
       const customItem = customMediaList.find(m => m.id === src.sampleId);
       candidate = (customItem && (customItem.thumb || customItem.dataUrl || (customItem.mediaType === 'image' ? (customItem.uploadPath || customItem.file) : null)))
@@ -3691,9 +3766,8 @@
       const modeTxt = autoShowEnabled
         ? 'AUTO'
         : (seqPlaying ? (clockAdvanceMode === 'kick' ? 'KICK' : 'SEQ') : 'MANUAL');
-      const cueLabel = (activeCue?.name || `Cue ${activeSceneIndex + 1}`).trim();
       const durTxt = `${Math.max(1, Number(activeCue?.duration) || 16)}${activeCue?.durationUnit === 'seconds' ? 's' : 'B'}`;
-      seqStatusBadge.textContent = `CUE ${activeSceneIndex + 1} (${cueLabel}) · ${durTxt} · ${modeTxt}`;
+      seqStatusBadge.textContent = `CUE ${activeSceneIndex + 1} · ${durTxt} · ${modeTxt}`;
     }
     if (seqSceneGrid) {
       seqSceneGrid.querySelectorAll('.seq-scene-pad').forEach((pad, idx) => {
@@ -3711,10 +3785,19 @@
   };
 
   function getCueSubtitleText(scene, idx) {
-    if (scene.sourceName) return scene.sourceName;
+    const shortWorldNames = ['Ocean 3D', 'Drive 3D', 'Terra 3D', 'Cosmos 3D'];
     if (scene.source && scene.source.kind === 'three') {
       const wIdx = Math.max(0, Math.min(3, Number(scene.source.threeWorld) || 0));
-      return `3D: ${threeWorldNames[wIdx] || 'Aquarium 3D'}`;
+      return shortWorldNames[wIdx] || 'Mundo 3D';
+    }
+    if (scene.sourceName) {
+      return String(scene.sourceName)
+        .replace(/^3D:\s*/i, '')
+        .replace(/Aquarium 3D/i, 'Ocean 3D')
+        .replace(/Endless Drive 3D/i, 'Drive 3D')
+        .replace(/Bio-Terra 3D/i, 'Terra 3D')
+        .replace(/Potree LiDAR 3D|Catedral \/ LiDAR 3D|Odisea Espacial \(Cosmos\)/i, 'Cosmos 3D')
+        .replace(/^Gen:\s*/i, '');
     }
     if (scene.source && (scene.source.name || scene.source.sourceName)) {
       return scene.source.name || scene.source.sourceName;
@@ -3731,12 +3814,11 @@
     const unitShort = scene.durationUnit === 'seconds' ? 's' : 'B';
     const cueName = (scene.name || `Cue ${idx + 1}`).trim();
     const subText = getCueSubtitleText(scene, idx);
-    btn.title = `CUE ${idx + 1} · ${cueName} | Fuente: ${subText} | Duración: ${dur}${unitShort} | Arrastra imagen/video aquí (Tecla ${idx + 1} · DAW Nota ${36 + idx} · CC ${21 + idx})`;
 
     const durBadge = btn.querySelector('.seq-scene-dur');
     if (durBadge) durBadge.textContent = `${dur}${unitShort}`;
     const titleEl = btn.querySelector('.seq-scene-title');
-    if (titleEl) titleEl.textContent = `CUE ${idx + 1} · ${cueName}`;
+    if (titleEl) titleEl.textContent = cueName;
     const subEl = btn.querySelector('.seq-scene-sub');
     if (subEl) subEl.textContent = subText;
 
@@ -3889,7 +3971,6 @@
       btn.id = `btnShowCue${idx + 1}`;
       btn.className = `seq-scene-pad${idx === activeSceneIndex ? ' active' : ''}`;
       btn.setAttribute('data-scene-index', String(idx));
-      btn.title = `CUE ${idx + 1} · ${cueName} | Fuente: ${subText} | Duración: ${dur}${unitShort} | Arrastra imagen/video aquí (Tecla ${idx + 1} · DAW Nota ${36 + idx} · CC ${21 + idx})`;
 
       if (previewUrl) {
         const bgEl = document.createElement('span');
@@ -3898,13 +3979,17 @@
         btn.appendChild(bgEl);
       }
 
+      const numBadge = document.createElement('span');
+      numBadge.className = 'seq-scene-num';
+      numBadge.textContent = String(idx + 1);
+
       const durBadge = document.createElement('span');
       durBadge.className = 'seq-scene-dur';
       durBadge.textContent = `${dur}${unitShort}`;
 
       const title = document.createElement('span');
       title.className = 'seq-scene-title';
-      title.textContent = `CUE ${idx + 1} · ${cueName}`;
+      title.textContent = cueName;
 
       const sub = document.createElement('span');
       sub.className = 'seq-scene-sub';
@@ -3917,6 +4002,7 @@
       progTrack.appendChild(progFill);
       cueProgressFillEls.push(progFill);
 
+      btn.appendChild(numBadge);
       btn.appendChild(durBadge);
       btn.appendChild(title);
       btn.appendChild(sub);
@@ -3965,10 +4051,14 @@
       b.classList.toggle('active', b.getAttribute('data-col') === palette);
     });
     if (visualEngine) {
-      visualEngine.params.monochrome = (palette === 'mono');
-      if (palette === 'original') visualEngine.setParam('hue', 0);
-      else if (palette === 'cyberpunk') visualEngine.setParam('hue', 290 / 360);
-      else if (palette === 'infrared') visualEngine.setParam('hue', 140 / 360);
+      if (typeof visualEngine.setPalette === 'function') {
+        visualEngine.setPalette(palette, 0.38);
+      } else {
+        visualEngine.params.monochrome = (palette === 'mono');
+        if (palette === 'original') visualEngine.setParam('hue', 0);
+        else if (palette === 'cyberpunk') visualEngine.setParam('hue', 290 / 360);
+        else if (palette === 'infrared') visualEngine.setParam('hue', 140 / 360);
+      }
     }
     if (emitTd && midiBridge) {
       const action = `color_${palette}`;
@@ -3999,7 +4089,7 @@
         src: src.src || src.file,
         file: src.file || src.src,
         url: src.src || src.file,
-        thumb: src.thumb || 'media/thumbs/tunnel.svg',
+        thumb: src.thumb || 'media/thumbs/city.jpg',
         theme: src.theme || 'galaxy'
       };
       loadSampleImage(apiItem, true);
@@ -4076,7 +4166,7 @@
     pulseEnabled = Boolean(pads.pulse);
     if (btnPulseToggle) {
       btnPulseToggle.classList.toggle('active', pulseEnabled);
-      btnPulseToggle.textContent = pulseEnabled ? '⚡ Pulse: ON' : '⚡ Pulse: OFF';
+      btnPulseToggle.textContent = pulseEnabled ? '⚡ Pulso: ON' : '⚡ Pulso';
     }
     if (visualEngine) visualEngine.setPulseEnabled(pulseEnabled);
     if (midiBridge) midiBridge.sendTdTrigger({ id: 'master_pulse', action: 'master_pulse', state: pulseEnabled, value: pulseEnabled ? 1 : 0 });
@@ -4404,7 +4494,7 @@
     pulseEnabled = false;
     if (btnPulseToggle) {
       btnPulseToggle.classList.remove('active');
-      btnPulseToggle.textContent = '⚡ Pulse: OFF';
+      btnPulseToggle.textContent = '⚡ Pulso';
     }
 
     // 2. Stop Auto-Show or Seq if they were overriding manual controls
@@ -4449,9 +4539,7 @@
 
     // 4. Reset Media framing & color palette pad to Original
     resetMediaFraming();
-    document.querySelectorAll('[data-col]').forEach(btn => {
-      btn.classList.toggle('active', btn.getAttribute('data-col') === 'original');
-    });
+    applyColorPresetByName('original', false);
 
     // 5. Resume video if a video source was active
     if (currentVideoElement && currentVideoElement.paused && !mediaPausedState) {
@@ -4545,15 +4633,21 @@
   if (btnSpawnRoadObj) {
     btnSpawnRoadObj.addEventListener('click', () => {
       if (!visualEngine || !visualEngine.threeEngine) return;
-      if (visualEngine.sourceMode !== 'three' || visualEngine.threeEngine.worldIndex !== 1) {
-        activateThreeWorld(1, true);
+      if (visualEngine.sourceMode !== 'three') {
+        const targetWorld = Number.isInteger(visualEngine.threeEngine.worldIndex)
+          ? visualEngine.threeEngine.worldIndex
+          : 1;
+        activateThreeWorld(targetWorld, true);
       }
-      visualEngine.threeEngine.spawnRoadObject(true);
+      if (visualEngine.threeEngine.worldIndex === 1 && typeof visualEngine.threeEngine.spawnRoadObject === 'function') {
+        visualEngine.threeEngine.spawnRoadObject(true);
+      }
       if (typeof visualEngine.threeEngine.cycleBiome === 'function') {
         const nextBiomeName = visualEngine.threeEngine.cycleBiome(true);
-        showToast(`🚗 Bioma: ${nextBiomeName || 'Transición'}`, 'cyan', 1600);
+        const worldLabel = visualEngine.threeEngine.worldNames[visualEngine.threeEngine.worldIndex] || '3D';
+        showToast(`🎲 ${worldLabel} · Bioma: ${nextBiomeName || 'Transición'}`, 'cyan', 1700);
       } else {
-        showToast('🚗 Objeto sorpresa generado en la carretera', 'cyan', 1400);
+        showToast('🎲 Bioma actualizado en Mundo 3D', 'cyan', 1400);
       }
     });
   }
@@ -4869,13 +4963,13 @@
     } catch (e) { }
     if (apiTokenStatusPill) {
       if (wTok && gTok) {
-        apiTokenStatusPill.textContent = '🟢 Clima + GIPHY Activos';
+        apiTokenStatusPill.textContent = '🟢 Clima + GIPHY';
       } else if (wTok) {
-        apiTokenStatusPill.textContent = `🟢 Clima Activo (${wTok.slice(0, 4)}···)`;
+        apiTokenStatusPill.textContent = '🟢 Clima';
       } else if (gTok) {
-        apiTokenStatusPill.textContent = `🟢 GIPHY Activo (${gTok.slice(0, 4)}···)`;
+        apiTokenStatusPill.textContent = '🟢 GIPHY';
       } else {
-        apiTokenStatusPill.textContent = '🟢 Token Activo (Bearer / AppID)';
+        apiTokenStatusPill.textContent = '🟢 Cloud';
       }
     }
   };
@@ -5140,14 +5234,16 @@
 
     try {
       let data = null;
-      try {
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch(`/api/weather?city=${encodeURIComponent(city)}&token=${encodeURIComponent(token)}`, { headers });
-        if (res.ok) {
-          const json = await res.json();
-          if (json && json.ok) data = json;
-        }
-      } catch (_) { }
+      if (hasLocalBackend) {
+        try {
+          const headers = token ? { Authorization: `Bearer ${token}` } : {};
+          const res = await fetch(`/api/weather?city=${encodeURIComponent(city)}&token=${encodeURIComponent(token)}`, { headers });
+          if (res.ok) {
+            const json = await res.json();
+            if (json && json.ok) data = json;
+          }
+        } catch (_) { }
+      }
 
       if (!data) {
         data = await fetchWeatherClientSideFallback(city, token);
@@ -5219,7 +5315,7 @@
         src: vid.url,
         file: vid.url,
         url: vid.url,
-        thumb: vid.thumb || 'media/thumbs/tunnel.svg',
+        thumb: vid.thumb || 'media/thumbs/city.jpg',
         theme: vid.theme || 'cyberpunk'
       };
 
@@ -5267,7 +5363,7 @@
         title: isGif ? '🎞️ GIF Directo URL' : '🎬 MP4 Directo URL',
         url: query,
         mediaType: isGif ? 'image' : 'video',
-        thumb: isGif ? query : 'media/thumbs/tunnel.svg',
+        thumb: isGif ? query : 'media/thumbs/city.jpg',
         theme: 'custom'
       };
       renderApiVideoResults([directItem]);
@@ -5290,14 +5386,16 @@
 
     try {
       let result = null;
-      try {
-        const res = await fetch(`/api/videos?q=${encodeURIComponent(query)}`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        if (res.ok) {
-          result = await res.json();
-        }
-      } catch (_) { }
+      if (hasLocalBackend) {
+        try {
+          const res = await fetch(`/api/videos?q=${encodeURIComponent(query)}`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+          });
+          if (res.ok) {
+            result = await res.json();
+          }
+        } catch (_) { }
+      }
 
       // Cloud / GitHub Pages direct browser fallback when local /api/videos is not running
       if (!result || !result.videos || result.videos.length === 0) {
@@ -5335,7 +5433,7 @@
                 id: `wiki_${p.pageid || idx}`,
                 title: `🎬 ${cleanTitle}`,
                 url: playUrl,
-                thumb: vi.thumburl || 'media/thumbs/tunnel.svg',
+                thumb: vi.thumburl || 'media/thumbs/city.jpg',
                 theme: query.toLowerCase()
               };
             }).filter(Boolean);
@@ -5401,6 +5499,284 @@
       if (e.key === 'Enter') searchCloudVideosFromApi();
     });
   }
+
+  // =========================================================================
+  // 🎛️ POLISHED HUD CONTROLLERS: LEFT DOCK TABS, MIDI POPOVER, CUE POPOVER & TOOLTIPS
+  // =========================================================================
+
+  // 1. Global Explanatory Tooltips Manager & `?` Toggle
+  const tooltipManager = (typeof window.VortexTooltipManager === 'function')
+    ? new window.VortexTooltipManager()
+    : null;
+  window.vortexTooltips = tooltipManager;
+
+  const btnToggleTooltips = document.getElementById('btnToggleTooltips');
+  if (btnToggleTooltips && tooltipManager) {
+    btnToggleTooltips.addEventListener('click', () => {
+      const enabled = tooltipManager.toggle();
+      showToast(enabled ? '💬 Tooltips de ayuda activados' : '💬 Tooltips de ayuda desactivados', 'info', 1600);
+    });
+  }
+
+  // 2. Left Dock Exclusive Tabs (Audio | Medios & Escena) & Full Collapse
+  const leftDock = document.getElementById('leftDock');
+  const btnToggleLeftDock = document.getElementById('btnToggleLeftDock');
+  const dockTabAudio = document.getElementById('dockTabAudio');
+  const dockTabMedia = document.getElementById('dockTabMedia');
+  const paneAudio = document.getElementById('moduleAudio');
+  const paneMedia = document.getElementById('mediaBay');
+  const DOCK_TAB_KEY = 'vortex_left_dock_tab_v1';
+  const DOCK_COLLAPSED_KEY = 'vortex_left_dock_collapsed_v1';
+
+  let activeLeftTab = localStorage.getItem(DOCK_TAB_KEY) || 'audio';
+  let leftDockCollapsed = localStorage.getItem(DOCK_COLLAPSED_KEY) === 'true';
+
+  function applyLeftDockState() {
+    const isMedia = activeLeftTab === 'media';
+    if (dockTabAudio) {
+      dockTabAudio.classList.toggle('active', !isMedia && !leftDockCollapsed);
+      dockTabAudio.setAttribute('aria-selected', String(!isMedia));
+    }
+    if (dockTabMedia) {
+      dockTabMedia.classList.toggle('active', isMedia && !leftDockCollapsed);
+      dockTabMedia.setAttribute('aria-selected', String(isMedia));
+    }
+    if (paneAudio) paneAudio.hidden = isMedia || leftDockCollapsed;
+    if (paneMedia) paneMedia.hidden = !isMedia || leftDockCollapsed;
+    if (leftDock) leftDock.classList.toggle('is-collapsed', leftDockCollapsed);
+    if (btnToggleLeftDock) {
+      btnToggleLeftDock.textContent = leftDockCollapsed ? '▶' : '◀';
+      btnToggleLeftDock.setAttribute('aria-expanded', String(!leftDockCollapsed));
+    }
+    try {
+      localStorage.setItem(DOCK_TAB_KEY, activeLeftTab);
+      localStorage.setItem(DOCK_COLLAPSED_KEY, String(leftDockCollapsed));
+    } catch (e) {}
+  }
+
+  if (dockTabAudio) {
+    dockTabAudio.addEventListener('click', () => {
+      if (activeLeftTab === 'audio' && !leftDockCollapsed) {
+        leftDockCollapsed = true;
+      } else {
+        activeLeftTab = 'audio';
+        leftDockCollapsed = false;
+      }
+      applyLeftDockState();
+    });
+  }
+
+  if (dockTabMedia) {
+    dockTabMedia.addEventListener('click', () => {
+      if (activeLeftTab === 'media' && !leftDockCollapsed) {
+        leftDockCollapsed = true;
+      } else {
+        activeLeftTab = 'media';
+        leftDockCollapsed = false;
+      }
+      applyLeftDockState();
+    });
+  }
+
+  if (btnToggleLeftDock) {
+    btnToggleLeftDock.addEventListener('click', () => {
+      leftDockCollapsed = !leftDockCollapsed;
+      applyLeftDockState();
+    });
+  }
+  applyLeftDockState();
+
+  // 3. MIDI Config Popover (Universal Absolute + Relative Infinite Encoders)
+  const midiPopover = document.getElementById('midiPopover');
+  const btnCloseMidiPopover = document.getElementById('btnCloseMidiPopover');
+  const btnMidiRescan = document.getElementById('btnMidiRescan');
+  const btnMidiLearnPopover = document.getElementById('btnMidiLearnPopover');
+  const btnResetMidiMappings = document.getElementById('btnResetMidiMappings');
+  const selectMidiRelFormat = document.getElementById('selectMidiRelFormat');
+  const midiRelFormatRow = document.getElementById('midiRelFormatRow');
+  const midiSensitivitySlider = document.getElementById('midiSensitivitySlider');
+  const midiSensitivityVal = document.getElementById('midiSensitivityVal');
+  const chkMidiAcceleration = document.getElementById('chkMidiAcceleration');
+
+  // 4. Cue & Show Editor Popover
+  const cueEditorPopover = document.getElementById('cueEditorPopover');
+  const btnToggleCueEditor = document.getElementById('btnToggleCueEditor');
+  const btnCloseCueEditor = document.getElementById('btnCloseCueEditor');
+
+  function positionPopoverNear(popoverEl, anchorEl, preferAbove = false) {
+    if (!popoverEl || !anchorEl) return;
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const popW = popoverEl.offsetWidth || 320;
+    const popH = popoverEl.offsetHeight || 280;
+    const margin = 10;
+
+    let left = anchorRect.left + (anchorRect.width - popW) * 0.5;
+    left = Math.max(margin, Math.min(window.innerWidth - popW - margin, left));
+
+    let top = preferAbove ? (anchorRect.top - popH - 8) : (anchorRect.bottom + 8);
+    if (top < margin) top = anchorRect.bottom + 8;
+    if (top + popH > window.innerHeight - margin) {
+      top = Math.max(margin, window.innerHeight - popH - margin);
+    }
+
+    popoverEl.style.left = `${Math.round(left)}px`;
+    popoverEl.style.top = `${Math.round(top)}px`;
+    popoverEl.style.right = 'auto';
+    popoverEl.style.bottom = 'auto';
+    popoverEl.style.transform = 'none';
+  }
+
+  function setMidiPopoverOpen(open) {
+    if (!midiPopover) return;
+    midiPopover.hidden = !open;
+    if (midiStatusGroup) {
+      midiStatusGroup.classList.toggle('is-open', open);
+      midiStatusGroup.setAttribute('aria-expanded', String(open));
+    }
+    if (open) {
+      if (cueEditorPopover) setCuePopoverOpen(false);
+      positionPopoverNear(midiPopover, midiStatusGroup, false);
+    }
+  }
+
+  function setCuePopoverOpen(open) {
+    if (!cueEditorPopover) return;
+    cueEditorPopover.hidden = !open;
+    if (btnToggleCueEditor) {
+      btnToggleCueEditor.classList.toggle('active', open);
+      btnToggleCueEditor.setAttribute('aria-expanded', String(open));
+    }
+    if (open) {
+      if (midiPopover) setMidiPopoverOpen(false);
+      positionPopoverNear(cueEditorPopover, btnToggleCueEditor || document.getElementById('moduleShow'), true);
+    }
+  }
+
+  function syncMidiSettingsControls() {
+    if (!midiBridge || typeof midiBridge.getSettings !== 'function') return;
+    const cfg = midiBridge.getSettings();
+    document.querySelectorAll('[data-midi-mode]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-midi-mode') === cfg.mode);
+    });
+    if (selectMidiRelFormat) {
+      selectMidiRelFormat.value = cfg.relativeFormat || 'auto';
+    }
+    if (midiRelFormatRow) {
+      midiRelFormatRow.style.opacity = cfg.mode === 'absolute' ? '0.45' : '1';
+      if (selectMidiRelFormat) selectMidiRelFormat.disabled = cfg.mode === 'absolute';
+    }
+    if (midiSensitivitySlider) {
+      midiSensitivitySlider.value = String(cfg.sensitivity || 1.0);
+    }
+    if (midiSensitivityVal) {
+      midiSensitivityVal.textContent = `${Number(cfg.sensitivity || 1.0).toFixed(1)}x`;
+    }
+    if (chkMidiAcceleration) {
+      chkMidiAcceleration.checked = Boolean(cfg.acceleration);
+    }
+  }
+
+  if (midiStatusGroup) {
+    midiStatusGroup.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = midiPopover ? midiPopover.hidden : false;
+      setMidiPopoverOpen(willOpen);
+      if (willOpen) {
+        syncMidiSettingsControls();
+        midiBridge.bindMidiInputs();
+      }
+    });
+  }
+
+  if (btnCloseMidiPopover) {
+    btnCloseMidiPopover.addEventListener('click', () => setMidiPopoverOpen(false));
+  }
+
+  if (btnMidiRescan) {
+    btnMidiRescan.addEventListener('click', async () => {
+      const ok = await midiBridge.initWebMidi();
+      if (ok && midiBridge.isMidiConnected) {
+        showToast(`🎹 ${midiBridge.connectedDevices.join(', ')} conectado`, 'cyan');
+      } else {
+        showToast('🔌 Sin controlador MIDI USB detectado', 'warn');
+      }
+    });
+  }
+
+  if (btnMidiLearnPopover) {
+    btnMidiLearnPopover.addEventListener('click', () => {
+      handleGlobalMidiLearnToggle();
+      setMidiPopoverOpen(false);
+    });
+  }
+
+  if (btnResetMidiMappings) {
+    btnResetMidiMappings.addEventListener('click', () => {
+      midiBridge.resetDefaultMappings();
+      showToast('↺ Mapeos MIDI CC restaurados por defecto (CC 1–14)', 'cyan');
+    });
+  }
+
+  document.querySelectorAll('[data-midi-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.getAttribute('data-midi-mode');
+      midiBridge.updateSettings({ mode });
+      syncMidiSettingsControls();
+      const names = { auto: 'Auto (Absoluto + Infinito)', absolute: 'Absoluto 0–127', relative: 'Relativo Infinito' };
+      showToast(`🎹 Modo MIDI: ${names[mode] || mode}`, 'cyan', 1800);
+    });
+  });
+
+  if (selectMidiRelFormat) {
+    selectMidiRelFormat.addEventListener('change', () => {
+      midiBridge.updateSettings({ relativeFormat: selectMidiRelFormat.value });
+      syncMidiSettingsControls();
+    });
+  }
+
+  if (midiSensitivitySlider) {
+    midiSensitivitySlider.addEventListener('input', () => {
+      const val = parseFloat(midiSensitivitySlider.value) || 1.0;
+      midiBridge.updateSettings({ sensitivity: val });
+      if (midiSensitivityVal) midiSensitivityVal.textContent = `${val.toFixed(1)}x`;
+    });
+  }
+
+  if (chkMidiAcceleration) {
+    chkMidiAcceleration.addEventListener('change', () => {
+      midiBridge.updateSettings({ acceleration: chkMidiAcceleration.checked });
+    });
+  }
+  syncMidiSettingsControls();
+
+  if (btnToggleCueEditor) {
+    btnToggleCueEditor.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = cueEditorPopover ? cueEditorPopover.hidden : false;
+      setCuePopoverOpen(willOpen);
+    });
+  }
+
+  if (btnCloseCueEditor) {
+    btnCloseCueEditor.addEventListener('click', () => setCuePopoverOpen(false));
+  }
+
+  // Close popovers on outside click or Escape key
+  document.addEventListener('mousedown', (e) => {
+    if (midiPopover && !midiPopover.hidden && !midiPopover.contains(e.target) && !(midiStatusGroup && midiStatusGroup.contains(e.target))) {
+      setMidiPopoverOpen(false);
+    }
+    if (cueEditorPopover && !cueEditorPopover.hidden && !cueEditorPopover.contains(e.target) && !(btnToggleCueEditor && btnToggleCueEditor.contains(e.target))) {
+      setCuePopoverOpen(false);
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (midiPopover && !midiPopover.hidden) setMidiPopoverOpen(false);
+      if (cueEditorPopover && !cueEditorPopover.hidden) setCuePopoverOpen(false);
+    }
+  });
 
   // Start cleanly in Generative Mode with Panel 1 100% enabled
   updateSourceIndicator('generator', 'Modo Generativo (Noise)');
