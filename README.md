@@ -114,7 +114,7 @@ VORTEX detecta automáticamente controladores MIDI USB y buses virtuales (como *
 
 ---
 
-## 📂 6. Estructura del Paquete para GitHub (`LISTO_PARA_GITHUB/`)
+## 📂 6. Estructura del Paquete
 
 ```text
 LISTO_PARA_GITHUB/
