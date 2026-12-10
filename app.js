@@ -7,26 +7,136 @@
 (function () {
   'use strict';
 
-  // --- API Base Resolution ---
+  // --- Environment & API Base Resolution ---
   const isFileProtocol = window.location.protocol === 'file:';
-  const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i.test(window.location.hostname || '');
-  const hasLocalBackend = isFileProtocol || isLocalHost;
+  const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  const isProductionHost = window.location.protocol === 'https:' || (!isLocalHost && window.location.hostname !== '');
+  const canUseLocalServerApi = !isFileProtocol && isLocalHost;
   const API_BASE = (isFileProtocol || !window.location.host) ? 'http://localhost:3000' : '';
 
-  // --- Toast Notification System ---
-  const toastStack = document.getElementById('toastStack');
-  function showToast(message, type = 'info', duration = 2800) {
-    if (!toastStack) return;
-    const toast = document.createElement('div');
-    toast.className = `hud-toast ${type === 'warn' ? 'toast--warn' : type === 'cyan' ? 'toast--cyan' : ''}`;
-    toast.textContent = message;
-    toastStack.appendChild(toast);
-    requestAnimationFrame(() => toast.classList.add('show'));
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 7000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
-    setTimeout(() => {
-      toast.classList.remove('show');
-      setTimeout(() => toast.remove(), 250);
-    }, duration);
+  function formatMediaPermissionError(err, kind = 'audio') {
+    const name = (err && err.name) || '';
+    const msg = String((err && err.message) || '');
+    const isAudio = kind === 'audio';
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      if (!window.isSecureContext && isProductionHost) {
+        return isAudio
+          ? 'La Entrada en Vivo requiere una conexión segura HTTPS o localhost.'
+          : 'La cámara web requiere una conexión segura HTTPS o localhost.';
+      }
+      return isAudio
+        ? 'Tu navegador no soporta captura de audio en vivo (getUserMedia).'
+        : 'Tu navegador no soporta captura de cámara web (getUserMedia).';
+    }
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || /denied|permission/i.test(msg)) {
+      return isAudio
+        ? 'Permiso de micrófono denegado. Actívalo en el candado de la barra de direcciones para usar Entrada en Vivo.'
+        : 'Permiso de cámara denegado. Actívalo en el candado de la barra de direcciones para usar la cámara.';
+    }
+    if (name === 'SecurityError') {
+      return isAudio
+        ? 'Acceso al micrófono bloqueado por contexto inseguro. Usa HTTPS o localhost.'
+        : 'Acceso a la cámara bloqueado por contexto inseguro. Usa HTTPS o localhost.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
+      return isAudio
+        ? 'No se detectó ningún micrófono o interfaz de audio conectada.'
+        : 'No se detectó ninguna cámara web conectada.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return isAudio
+        ? 'El micrófono o interfaz está siendo usado por otra app. Ciérrala e intenta de nuevo.'
+        : 'La cámara web está ocupada por otra aplicación.';
+    }
+    return isAudio
+      ? 'No se pudo activar la entrada de audio en vivo.'
+      : 'No se pudo acceder a la cámara web.';
+  }
+
+  // --- Toast Notification System (Single-slot, non-stacking, MIDI-silent) ---
+  const toastStack = document.getElementById('toastStack');
+  const TOAST_MUTE_STORAGE_KEY = 'vortex_toasts_muted_v1';
+  let toastsMuted = false;
+  try {
+    toastsMuted = localStorage.getItem(TOAST_MUTE_STORAGE_KEY) === '1';
+  } catch (e) {}
+
+  let activeToastEl = null;
+  let activeToastTimer = null;
+  let activeToastFadeTimer = null;
+  let isMidiTriggeredAction = false;
+
+  function dismissActiveToast() {
+    if (activeToastTimer) { clearTimeout(activeToastTimer); activeToastTimer = null; }
+    if (activeToastFadeTimer) { clearTimeout(activeToastFadeTimer); activeToastFadeTimer = null; }
+    if (activeToastEl) {
+      activeToastEl.classList.remove('show');
+      const elToRemove = activeToastEl;
+      activeToastFadeTimer = setTimeout(() => {
+        if (elToRemove && elToRemove.parentNode) elToRemove.remove();
+        if (activeToastEl === elToRemove) activeToastEl = null;
+      }, 180);
+    }
+  }
+
+  function setToastsMuted(muted) {
+    toastsMuted = Boolean(muted);
+    try {
+      localStorage.setItem(TOAST_MUTE_STORAGE_KEY, toastsMuted ? '1' : '0');
+    } catch (e) {}
+    const chk = document.getElementById('chkMuteToasts');
+    if (chk) chk.checked = toastsMuted;
+    if (toastsMuted) dismissActiveToast();
+  }
+
+  function showToast(message, type = 'info', duration = 1800, opts = {}) {
+    if (!toastStack || !message) return;
+    if (isMidiTriggeredAction && !opts.allowDuringMidi) return;
+    if (toastsMuted && type !== 'warn' && !opts.force) return;
+
+    if (activeToastTimer) { clearTimeout(activeToastTimer); activeToastTimer = null; }
+    if (activeToastFadeTimer) { clearTimeout(activeToastFadeTimer); activeToastFadeTimer = null; }
+
+    if (!activeToastEl || !activeToastEl.parentNode) {
+      toastStack.innerHTML = '';
+      const toast = document.createElement('div');
+      const msgSpan = document.createElement('span');
+      msgSpan.className = 'hud-toast-msg';
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'hud-toast-close';
+      closeBtn.setAttribute('aria-label', 'Cerrar aviso');
+      closeBtn.textContent = '×';
+      closeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        dismissActiveToast();
+      });
+      toast.appendChild(msgSpan);
+      toast.appendChild(closeBtn);
+      toastStack.appendChild(toast);
+      activeToastEl = toast;
+    }
+
+    const typeCls = type === 'warn' ? 'toast--warn' : type === 'cyan' ? 'toast--cyan' : '';
+    activeToastEl.className = `hud-toast ${typeCls} show`;
+    const msgNode = activeToastEl.querySelector('.hud-toast-msg');
+    if (msgNode) msgNode.textContent = message;
+
+    const maxMs = type === 'warn' ? 4500 : 2400;
+    const stayMs = Math.min(maxMs, Math.max(1200, Number(duration) || (type === 'warn' ? 3800 : 1800)));
+    activeToastTimer = setTimeout(() => {
+      dismissActiveToast();
+    }, stayMs);
   }
 
   // --- DOM Elements ---
@@ -171,6 +281,7 @@
   const btnClockKick = document.getElementById('btnClockKick');
   const bpmClockLed = document.getElementById('bpmClockLed');
   const bpmReadoutText = document.getElementById('bpmReadoutText');
+  const bpmExtClkBadge = document.getElementById('bpmExtClkBadge');
   const btnLockBpm = document.getElementById('btnLockBpm');
 
   // Live Show Sequences, Song Export/Import & Scene Edit Bar
@@ -220,7 +331,19 @@
 
   new ThemeManager();
 
-  // --- Initialize WebGL Autonomous Visual Engine ---
+  // --- Initialize WebGL Autonomous Visual Engine & Boot Overlay ---
+  const bootLoaderOverlay = document.getElementById('bootLoaderOverlay');
+  let bootOverlayDismissed = false;
+  function dismissBootLoaderOverlay() {
+    if (bootOverlayDismissed || !bootLoaderOverlay) return;
+    bootOverlayDismissed = true;
+    bootLoaderOverlay.classList.add('is-hidden');
+    setTimeout(() => {
+      bootLoaderOverlay.hidden = true;
+    }, 340);
+  }
+  const bootSafetyTimer = setTimeout(dismissBootLoaderOverlay, 1600);
+
   let visualEngine = null;
   try {
     visualEngine = new VisualEngine(glCanvas, {
@@ -235,11 +358,31 @@
       }
     });
     visualEngine.start();
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        clearTimeout(bootSafetyTimer);
+        dismissBootLoaderOverlay();
+      });
+    });
   } catch (err) {
-    console.error('[Vortex] WebGL init error:', err);
+    clearTimeout(bootSafetyTimer);
+    dismissBootLoaderOverlay();
     if (engineLabel) engineLabel.textContent = 'WebGL Fallback Error';
     if (engineLed) engineLed.className = 'status-led warn';
+    showToast('WebGL no está disponible en este navegador o GPU. Verifica la aceleración por hardware.', 'warn', 4500, { force: true });
   }
+
+  // Passive user-gesture listener to resume an already-created suspended AudioContext cleanly
+  ['pointerdown', 'keydown'].forEach((evtName) => {
+    window.addEventListener(evtName, () => {
+      try {
+        const ctx = visualEngine && visualEngine.audio && visualEngine.audio.context;
+        if (ctx && ctx.state === 'suspended') {
+          ctx.resume().catch(() => { });
+        }
+      } catch (_) { }
+    }, { passive: true, once: true });
+  });
 
   // --- Photosensitive Epilepsy Initial Warning Modal ---
   if (epilepsyModal && btnAcceptEpilepsyModal) {
@@ -343,24 +486,136 @@
   let updateCueProgressBarFn = null;
   let lastSceneMidiTriggerTime = 0;
 
+  // DAW MIDI Note Modulation, Gate FX & External Clock State
+  const manualKnobTouchTimes = Object.create(null);
+  let midiPitchTargetNorm = 0.5;
+  let midiPitchSmoothed = 0.5;
+  let midiPitchHasSignal = false;
+  let lastPitchNoteTs = 0;
+  let prevPitchTargetSetting = 'off';
+  let midiVelEnv = 0.0;
+  let midiVelEnvTarget = 0.0;
+  let midiPulseTriggerEnv = 0.0;
+
+  let extClockActive = false;
+  let extClockBpm = 120;
+  let lastExtClockActivityTs = 0;
+  let lastDisplayedBpmText = '';
+  let lastSyncedBpmKnobInt = -1;
+  let lastExtClkBadgeBpm = -1;
+  let midiMonitorLedTimer = null;
+  let extClkPulseTimer = null;
+
+  function updateMidiMonitor(text, pulseLed = true) {
+    const monitorEl = document.getElementById('midiMonitorReadout');
+    if (monitorEl && text) {
+      monitorEl.textContent = text;
+    }
+    if (pulseLed) {
+      const ledEl = document.getElementById('midiMonitorLed');
+      if (ledEl) {
+        ledEl.classList.add('is-active');
+        if (midiMonitorLedTimer) clearTimeout(midiMonitorLedTimer);
+        midiMonitorLedTimer = setTimeout(() => {
+          ledEl.classList.remove('is-active');
+        }, 120);
+      }
+    }
+  }
+
+  function updateClockPopoverStatus(active, bpmVal = null) {
+    const statusPill = document.getElementById('midiClockPopoverStatus');
+    if (!statusPill) return;
+    if (active && bpmVal) {
+      const rounded = Math.round(bpmVal);
+      if (rounded !== lastExtClkBadgeBpm) {
+        lastExtClkBadgeBpm = rounded;
+        statusPill.textContent = `EXT ${rounded} BPM`;
+      }
+      statusPill.classList.add('is-ext');
+    } else {
+      if (lastExtClkBadgeBpm !== -1) {
+        lastExtClkBadgeBpm = -1;
+      }
+      statusPill.textContent = 'Interno';
+      statusPill.classList.remove('is-ext');
+    }
+  }
+
+  function populateMidiPortSelectors(devices = []) {
+    const cfg = (typeof midiBridge !== 'undefined' && midiBridge && typeof midiBridge.getSettings === 'function')
+      ? midiBridge.getSettings()
+      : { dawPort: 'all', bioPort: 'all' };
+
+    const specs = [
+      { id: 'selectMidiDawPort', current: cfg.dawPort || 'all' },
+      { id: 'selectMidiBioPort', current: cfg.bioPort || 'all' }
+    ];
+
+    specs.forEach(({ id, current }) => {
+      const sel = document.getElementById(id);
+      if (!sel) return;
+      const existing = sel.value || current || 'all';
+      sel.innerHTML = '';
+
+      const optAll = document.createElement('option');
+      optAll.value = 'all';
+      optAll.textContent = 'Todos los puertos';
+      sel.appendChild(optAll);
+
+      const seen = new Set(['all']);
+      devices.forEach((devName) => {
+        if (!devName || seen.has(devName)) return;
+        seen.add(devName);
+        const opt = document.createElement('option');
+        opt.value = devName;
+        opt.textContent = devName;
+        sel.appendChild(opt);
+      });
+
+      const targetVal = current || existing || 'all';
+      if (targetVal !== 'all' && !seen.has(targetVal)) {
+        const optSaved = document.createElement('option');
+        optSaved.value = targetVal;
+        optSaved.textContent = `${targetVal} (offline)`;
+        sel.appendChild(optSaved);
+      }
+      sel.value = targetVal;
+    });
+  }
+
   const midiBridge = new MidiAndBridgeController({
     onMidiStatusChange: (status) => {
+      const unsupported = Boolean(status && status.supported === false);
+      if (midiStatusGroup) {
+        midiStatusGroup.classList.toggle('is-unsupported', unsupported);
+        midiStatusGroup.title = unsupported ? 'MIDI no disponible en este navegador — usa Chrome/Edge' : '';
+      }
       if (midiLed) {
-        midiLed.className = status && status.connected ? 'status-led online' : 'status-led';
+        midiLed.className = unsupported
+          ? 'status-led warn'
+          : (status && status.connected ? 'status-led online' : 'status-led');
       }
       if (midiStatusText) {
         midiStatusText.textContent = (status && status.message) ? status.message : 'MIDI: Desconectado';
       }
       const devicesBox = document.getElementById('midiPopoverDevices');
       if (devicesBox) {
-        if (status && !status.supported) {
-          devicesBox.textContent = 'Web MIDI no soportado (usa Chrome o Edge)';
+        if (unsupported) {
+          devicesBox.textContent = 'MIDI no disponible en este navegador — usa Chrome/Edge';
         } else if (status && status.connected && status.devices && status.devices.length) {
           devicesBox.textContent = `🟢 ${status.devices.join(' · ')}`;
+        } else if (status && status.permissionDenied) {
+          devicesBox.textContent = 'Permiso Web MIDI pendiente — usa 🔄 Re-escanear';
         } else {
-          devicesBox.textContent = 'Sin dispositivos USB MIDI detectados';
+          devicesBox.textContent = 'Sin dispositivos USB / virtuales detectados';
         }
       }
+      if (unsupported) {
+        const monitorEl = document.getElementById('midiMonitorReadout');
+        if (monitorEl) monitorEl.textContent = 'MIDI no disponible en este navegador — usa Chrome/Edge';
+      }
+      populateMidiPortSelectors((status && status.devices) || []);
       if (midiActivityBadge && (!status || !status.connected)) {
         midiActivityBadge.hidden = true;
       }
@@ -380,21 +635,22 @@
         const modeTag = info.isRelative ? '∞' : '';
         midiActivityBadge.textContent = `CC ${info.cc}${modeTag} · ${Math.round(Number(info.value) * 100)}%`;
       }
-      const monitorEl = document.getElementById('midiMonitorReadout');
-      if (monitorEl && info && info.cc !== undefined) {
+      if (info && info.cc !== undefined) {
+        const ch = info.channel || 1;
         const tgt = info.targetLabel ? ` → ${info.targetLabel}` : '';
         const fmt = info.formatLabel || (info.isRelative ? 'REL' : 'ABS');
-        monitorEl.textContent = `CC #${info.cc} | raw ${info.raw} | ${fmt} | ${Math.round(Number(info.value) * 100)}%${tgt}`;
+        updateMidiMonitor(`CH ${ch} · CC ${info.cc} · ${info.raw} (${fmt})${tgt}`, true);
       }
-      // Retransmit bio-input for Web MIDI CC 80, standard CC 14..17 or active Bio mode
-      if (info && info.cc !== undefined) {
+      // Isolated Bio-Input routing: respects bioPort / bioChannel filter
+      if (info && info.cc !== undefined && info.matchesBio) {
         const ccNum = Number(info.cc);
-        if (ccNum === 80 || [14, 15, 16, 17].includes(ccNum) || (typeof bioTo3DEnabled !== 'undefined' && bioTo3DEnabled)) {
+        const bioIsolated = midiBridge && typeof midiBridge.isBioIsolated === 'function' && midiBridge.isBioIsolated();
+        if (ccNum === 80 || [14, 15, 16, 17].includes(ccNum) || (bioIsolated && typeof bioTo3DEnabled !== 'undefined' && bioTo3DEnabled)) {
           applyBioInput(Number(info.value), 'midi_cc_' + ccNum);
         }
       }
-      // Trigger Show Sequencer Scenes 1..8 via MIDI CC 21..28 (WebGL mode only)
-      if (activeEngine !== 'td' && info && info.cc >= 21 && info.cc <= 28 && Number(info.value) >= 0.5) {
+      // Trigger Show Sequencer Scenes 1..8 via MIDI CC 21..28 (WebGL mode + DAW filter)
+      if (activeEngine !== 'td' && info && info.matchesDaw && info.cc >= 21 && info.cc <= 28 && Number(info.value) >= 0.5) {
         const nowTs = performance.now();
         if (nowTs - lastSceneMidiTriggerTime >= 220) {
           lastSceneMidiTriggerTime = nowTs;
@@ -410,8 +666,56 @@
       const label = (target && (target.label || target.channelName)) || 'Parámetro';
       showToast(`🎹 MIDI CC #${cc} asignado a "${label}"`, 'cyan');
     },
-    onMidiNote: (note, velocity) => {
-      handleIncomingMidiNote(note, velocity);
+    onMidiNoteEvent: (payload) => {
+      handleIncomingMidiNoteEvent(payload);
+    },
+    onMidiClock: (info) => {
+      const cfg = midiBridge.getSettings();
+      if (!cfg.clockSyncEnabled || !info || !info.bpm) return;
+      extClockActive = true;
+      extClockBpm = Math.max(40, Math.min(240, Number(info.bpm) || 120));
+      lastExtClockActivityTs = performance.now();
+      if (info.quarterPulse && bpmExtClkBadge) {
+        bpmExtClkBadge.classList.add('pulse');
+        if (extClkPulseTimer) clearTimeout(extClkPulseTimer);
+        extClkPulseTimer = setTimeout(() => {
+          bpmExtClkBadge.classList.remove('pulse');
+        }, 110);
+      }
+      updateClockPopoverStatus(true, extClockBpm);
+    },
+    onMidiTransport: (ev) => {
+      const cfg = midiBridge.getSettings();
+      if (!cfg.clockSyncEnabled || !ev) return;
+      if (ev.type === 'start') {
+        beatPhase = 0;
+        seqBeatAccumulator = 0;
+        seqSecondAccumulator = 0;
+        if (typeof setSequencerPlaying === 'function') setSequencerPlaying(true, 'midi_clock');
+      } else if (ev.type === 'continue') {
+        if (typeof setSequencerPlaying === 'function') setSequencerPlaying(true, 'midi_clock');
+      } else if (ev.type === 'stop') {
+        if (typeof setSequencerPlaying === 'function') setSequencerPlaying(false, 'midi_clock');
+      }
+    },
+    onMidiClockStatus: (st) => {
+      if (!st || !st.active) {
+        extClockActive = false;
+        if (bpmExtClkBadge) bpmExtClkBadge.hidden = true;
+        updateClockPopoverStatus(false, null);
+      }
+    },
+    onMidiAllNotesOff: (info) => {
+      if (typeof releaseAllGateFx === 'function') {
+        releaseAllGateFx((info && info.reason) || 'panic');
+      }
+    },
+    onMidiMappingsChange: (info) => {
+      if (typeof refreshKnobUnbindBadges === 'function') refreshKnobUnbindBadges();
+      if (typeof renderActiveMidiMappingsList === 'function') renderActiveMidiMappingsList();
+      if (info && info.action === 'unbind_context') {
+        showToast(`✕ Desvinculado: ${info.label || info.targetId}`, 'info', 1600);
+      }
     },
     onTdTx: (packet) => {
       formatTdTxMonitor(packet);
@@ -436,11 +740,6 @@
       bioTo3DEnabled = !bioTo3DEnabled;
       btnBioTo3D.classList.toggle('active', bioTo3DEnabled);
       btnBioTo3D.textContent = bioTo3DEnabled ? '🌱 Bio → 3D: ON' : '🌱 Bio → 3D: OFF';
-      showToast(
-        bioTo3DEnabled ? '🌱 Bio → Mundo 3D: Conectado' : '🌱 Bio → Mundo 3D: Desconectado',
-        bioTo3DEnabled ? 'cyan' : 'warn',
-        1600
-      );
     });
   }
 
@@ -553,11 +852,20 @@
       onChange: (val, normVal, instance, source) => {
         lastMovedKnobId = def.id;
         lastMovedKnobTime = performance.now();
+        if (source === 'ui' || source === 'midi') {
+          manualKnobTouchTimes[def.id] = lastMovedKnobTime;
+        }
 
         if (def.id === 'bpm') {
           currentBpm = Number(val) || 120;
-          if (visualEngine) visualEngine.setBPM(currentBpm);
-          if (bpmReadoutText) bpmReadoutText.textContent = `${Math.round(currentBpm)} BPM`;
+          if (!extClockActive) {
+            if (visualEngine) visualEngine.setBPM(currentBpm);
+            const bpmTxt = `${Math.round(currentBpm)} BPM`;
+            if (bpmReadoutText && bpmTxt !== lastDisplayedBpmText) {
+              lastDisplayedBpmText = bpmTxt;
+              bpmReadoutText.textContent = bpmTxt;
+            }
+          }
         } else if (def.id === 'camOrbit') {
           if (visualEngine) visualEngine.setThreeCameraOrbit(normVal);
         } else if (def.id === 'camZoom') {
@@ -626,9 +934,9 @@
     midiBridge.registerKnob(knob);
   });
 
-  // Guarantee AUDIO SENS keeps CC 6 active (never stuck showing "NO CC" from stale storage)
+  // Guarantee AUDIO SENS keeps CC 6 on initial factory boot (never override explicit user unbind/clear)
   const audioSensKnob = knobs['audioDepth'];
-  if (audioSensKnob && audioSensKnob.cc !== 6) {
+  if (!midiBridge.hasSavedCcSnapshot && audioSensKnob && audioSensKnob.cc !== 6) {
     const ownerOfCc6 = midiBridge.ccMap.get(6);
     if (!ownerOfCc6 || !knobs[ownerOfCc6] || audioSensKnob.cc === null || audioSensKnob.cc === undefined) {
       midiBridge.ccMap.forEach((kId, existingCc) => {
@@ -636,7 +944,6 @@
       });
       midiBridge.ccMap.set(6, 'audioDepth');
       audioSensKnob.setMidiCC(6);
-      midiBridge.saveMappings();
     }
   }
 
@@ -970,11 +1277,72 @@
       }
     }
 
-    // Read live BPM directly from TEMPO knob (CC 12) so visual clock & WebGL speed react instantaneously
-    const liveBpm = knobs['bpm'] ? (Number(knobs['bpm'].value) || currentBpm) : currentBpm;
+    // External MIDI Clock timeout fallback (>2s -> return cleanly to internal BPM)
+    const midiCfg = (midiBridge && typeof midiBridge.getSettings === 'function')
+      ? midiBridge.getSettings()
+      : null;
+    if (extClockActive && (!midiCfg || !midiCfg.clockSyncEnabled || (now - lastExtClockActivityTs > 2000))) {
+      extClockActive = false;
+      lastSyncedBpmKnobInt = -1;
+      if (bpmExtClkBadge) bpmExtClkBadge.hidden = true;
+      updateClockPopoverStatus(false, null);
+    }
+
+    // Resolve live BPM (External MIDI Clock vs internal TEMPO knob) with DOM reflow guard
+    let liveBpm = knobs['bpm'] ? (Number(knobs['bpm'].value) || currentBpm) : currentBpm;
+    if (extClockActive) {
+      liveBpm = extClockBpm;
+      if (bpmExtClkBadge && bpmExtClkBadge.hidden) bpmExtClkBadge.hidden = false;
+      const clampedKnobBpm = Math.round(Math.max(40, Math.min(200, extClockBpm)));
+      if (knobs['bpm'] && clampedKnobBpm !== lastSyncedBpmKnobInt) {
+        lastSyncedBpmKnobInt = clampedKnobBpm;
+        knobs['bpm'].setValue(clampedKnobBpm, false, 'midi_clock');
+      }
+    } else if (bpmExtClkBadge && !bpmExtClkBadge.hidden) {
+      bpmExtClkBadge.hidden = true;
+    }
+
     currentBpm = liveBpm;
     if (visualEngine) visualEngine.setBPM(liveBpm);
-    if (bpmReadoutText) bpmReadoutText.textContent = `${Math.round(liveBpm)} BPM`;
+    const nextBpmText = `${Math.round(liveBpm)} BPM`;
+    if (bpmReadoutText && nextBpmText !== lastDisplayedBpmText) {
+      lastDisplayedBpmText = nextBpmText;
+      bpmReadoutText.textContent = nextBpmText;
+    }
+
+    // MIDI Velocity Impact Envelope & Pulse Trigger smooth attack/release
+    if (midiVelEnvTarget > midiVelEnv) {
+      midiVelEnv += (midiVelEnvTarget - midiVelEnv) * (1.0 - Math.exp(-deltaTime * 42.0));
+    } else {
+      midiVelEnv *= Math.exp(-deltaTime * 7.2);
+      if (midiVelEnv < 0.002) midiVelEnv = 0.0;
+    }
+    midiVelEnvTarget *= Math.exp(-deltaTime * 10.0);
+    if (midiVelEnvTarget < 0.002) midiVelEnvTarget = 0.0;
+
+    if (midiPulseTriggerEnv > 0.002) {
+      midiPulseTriggerEnv *= Math.exp(-deltaTime * 5.8);
+      if (midiPulseTriggerEnv < 0.002) midiPulseTriggerEnv = 0.0;
+    } else {
+      midiPulseTriggerEnv = 0.0;
+    }
+
+    const totalMidiImpact = Math.min(1.0, midiVelEnv + midiPulseTriggerEnv);
+    if (activeEngine === 'webgl' && visualEngine && typeof visualEngine.setMidiImpact === 'function') {
+      visualEngine.setMidiImpact(totalMidiImpact);
+    }
+
+    // Melodic Pitch Modulation (C1..C5 -> configurable visual target, manual knob priority preserved)
+    if (activeEngine === 'webgl' && visualEngine && midiCfg && midiCfg.pitchTarget && midiCfg.pitchTarget !== 'off' && midiPitchHasSignal) {
+      const pTarget = midiCfg.pitchTarget;
+      const lastManual = manualKnobTouchTimes[pTarget] || 0;
+      if (lastPitchNoteTs >= lastManual) {
+        midiPitchSmoothed += (midiPitchTargetNorm - midiPitchSmoothed) * (1.0 - Math.exp(-deltaTime * 12.0));
+        const velBoost = midiCfg.velImpactEnabled ? (midiVelEnv * 0.14) : 0.0;
+        const modVal = Math.max(0.0, Math.min(1.0, midiPitchSmoothed + velBoost));
+        visualEngine.setParam(pTarget, modVal);
+      }
+    }
 
     // Accumulate phase: beatPhase += dt * (bpm / 60.0) * divisionMultiplier
     beatPhase += deltaTime * (liveBpm / 60.0) * beatMultiplier;
@@ -1038,10 +1406,10 @@
 
     if (visualEngine && visualEngine.threeEngine && typeof visualEngine.threeEngine.updateAudio === 'function') {
       visualEngine.threeEngine.updateAudio({
-        bass: rawBass,
-        mid: rawMid,
-        treble: rawTreble,
-        beatPulse,
+        bass: totalMidiImpact > 0.002 ? Math.max(rawBass, totalMidiImpact * 0.55) : rawBass,
+        mid: totalMidiImpact > 0.002 ? Math.max(rawMid, totalMidiImpact * 0.35) : rawMid,
+        treble: totalMidiImpact > 0.002 ? Math.max(rawTreble, totalMidiImpact * 0.28) : rawTreble,
+        beatPulse: totalMidiImpact > 0.002 ? Math.max(beatPulse, totalMidiImpact) : beatPulse,
         spectrum16
       });
     }
@@ -1723,6 +2091,19 @@
     resetMediaFraming();
 
     if (mediaType === 'video') {
+      if (sample.isBuiltinLoop || String(mediaSrc || '').startsWith('builtin://')) {
+        if (typeof window.__createFallbackApiVideoStream === 'function') {
+          const demoVid = window.__createFallbackApiVideoStream(sample);
+          if (demoVid) {
+            currentVideoElement = demoVid;
+            if (visualEngine) {
+              visualEngine.setMedia(demoVid, 'video');
+              visualEngine.params.useTexture = 1.0;
+            }
+          }
+        }
+        return;
+      }
       const video = document.createElement('video');
       video.autoplay = true;
       video.loop = true;
@@ -1794,6 +2175,10 @@
     if (!isImage && !isVideo) {
       showToast(`Formato no soportado (${file.name})`, 'warn');
       return null;
+    }
+
+    if (activateNow && sourceLabel) {
+      sourceLabel.textContent = `⏳ Cargando ${file.name}...`;
     }
 
     const mediaType = isVideo ? 'video' : 'image';
@@ -1909,7 +2294,7 @@
   }
 
   async function uploadFileForTouchDesigner(file, mediaType, sendToTdNow = true) {
-    if (!hasLocalBackend) return null;
+    if (activeEngine !== 'td' || !canUseLocalServerApi) return null;
     try {
       const activateParam = sendToTdNow ? 'true' : 'false';
       const res = await fetch(`${API_BASE}/api/upload?activate=${activateParam}`, {
@@ -2024,6 +2409,11 @@
       stopCurrentVideo();
       setActiveSampleThumb(null);
       try {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+          const err = new Error('getUserMedia unavailable');
+          err.name = window.isSecureContext ? 'NotSupportedError' : 'SecurityError';
+          throw err;
+        }
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false
@@ -2052,8 +2442,7 @@
         };
       } catch (err) {
         stopWebcam();
-        console.warn('Acceso a cámara denegado o no disponible:', err);
-        showToast('No se pudo acceder a la cámara web', 'warn');
+        showToast(formatMediaPermissionError(err, 'camera'), 'warn', 4200, { force: true });
       }
     });
   }
@@ -2065,7 +2454,7 @@
     btnPlayPause.addEventListener('click', () => {
       if (currentVideoElement) {
         if (currentVideoElement.paused) {
-          currentVideoElement.play();
+          currentVideoElement.play().catch(() => { });
         } else {
           currentVideoElement.pause();
         }
@@ -2401,7 +2790,7 @@
     if (engineLed) engineLed.className = 'status-led online';
     if (fpsReadout) fpsReadout.textContent = 'TX LIVE';
 
-    if (withVideoStream && tdLiveImage) {
+    if (withVideoStream && canUseLocalServerApi && tdLiveImage) {
       tdHasIncomingVideoFrame = true;
       tdLiveImage.classList.add('active');
       tdLiveImage.src = `${API_BASE}/api/stream?t=${Date.now()}`;
@@ -2434,7 +2823,7 @@
   }
 
   async function checkTouchDesignerConnection() {
-    if (!hasLocalBackend) return false;
+    if (!canUseLocalServerApi) return false;
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 1600);
@@ -2454,6 +2843,23 @@
       tdModalFeedback.hidden = true;
       tdModalFeedback.textContent = '';
     }
+    if (!canUseLocalServerApi) {
+      if (tdModalStatusPill) {
+        tdModalStatusPill.textContent = 'Solo disponible en localhost';
+        tdModalStatusPill.classList.remove('online');
+      }
+      if (tdModalLed) tdModalLed.className = 'status-led warn';
+      if (tdModalFeedback) {
+        tdModalFeedback.hidden = false;
+        tdModalFeedback.style.borderColor = 'rgba(245, 158, 11, 0.45)';
+        tdModalFeedback.style.color = '#fbbf24';
+        tdModalFeedback.textContent =
+          'ℹ️ Estás ejecutando VORTEX en modo web independiente (GitHub Pages / archivo estático). El puente local de TouchDesigner requiere servidor en localhost; puedes seguir usando el motor WebGL y los 4 mundos 3D completos.';
+      }
+      showToast('Modo TD requiere TouchDesigner local. Puedes seguir usando VORTEX en WebGL.', 'cyan', 3200, { force: true });
+      return;
+    }
+
     if (tdModalStatusPill) {
       tdModalStatusPill.textContent = 'Verificando...';
       tdModalStatusPill.classList.remove('online');
@@ -2505,6 +2911,10 @@
   // Apply Custom WebSocket URL inside TD Modal
   if (btnTdApplyWs && tdModalWsInput) {
     btnTdApplyWs.addEventListener('click', () => {
+      if (!canUseLocalServerApi) {
+        showToast('Modo TD requiere TouchDesigner local. Puedes seguir usando VORTEX en WebGL.', 'warn', 3500, { force: true });
+        return;
+      }
       const customUrl = tdModalWsInput.value.trim();
       if (customUrl) {
         localStorage.setItem('vortex_td_ws_url', customUrl);
@@ -2518,6 +2928,10 @@
   // Point 4: Primary button "Ya abrí mi archivo en TouchDesigner -> Ir a la Consola TD"
   if (btnTdEnterDeck) {
     btnTdEnterDeck.addEventListener('click', () => {
+      if (!canUseLocalServerApi) {
+        showToast('Puente TouchDesigner no disponible en producción estática. Usa "Continuar en WebGL".', 'warn', 3500, { force: true });
+        return;
+      }
       if (tdModalWsInput && tdModalWsInput.value.trim()) {
         const url = tdModalWsInput.value.trim();
         localStorage.setItem('vortex_td_ws_url', url);
@@ -2530,6 +2944,17 @@
 
   if (btnTdRetry) {
     btnTdRetry.addEventListener('click', async () => {
+      if (!canUseLocalServerApi) {
+        if (tdModalFeedback) {
+          tdModalFeedback.hidden = false;
+          tdModalFeedback.style.borderColor = 'rgba(245, 158, 11, 0.45)';
+          tdModalFeedback.style.color = '#fbbf24';
+          tdModalFeedback.textContent =
+            'ℹ️ Sin servidor local activo (modo GitHub Pages). El puente TouchDesigner solo opera en localhost; WebGL funciona al 100% aquí.';
+        }
+        showToast('Modo TD disponible solo en entorno local (localhost).', 'warn', 3000, { force: true });
+        return;
+      }
       btnTdRetry.textContent = '⏳ Verificando stream...';
       const ok = await checkTouchDesignerConnection();
       btnTdRetry.textContent = '🔄 Verificar stream de video TD';
@@ -2573,7 +2998,10 @@
           if (audioLed) audioLed.className = micOn ? 'status-led online' : 'status-led';
           syncAudioHudState({ active: micOn, mode: micOn ? 'device' : 'none' });
           await populateAudioDevices();
-        } catch (e) { }
+        } catch (e) {
+          syncAudioHudState({ active: false, mode: 'none' });
+          showToast(formatMediaPermissionError(e, 'audio'), 'warn', 4200, { force: true });
+        }
       } else if (isTrackPlaying) {
         ensureAudioContinuity(true);
       }
@@ -2612,7 +3040,7 @@
         audioDeviceSelect.value = prevValue;
       }
     } catch (e) {
-      console.warn('[Vortex] Error enumerando dispositivos de audio:', e);
+      // Silencioso en contextos sin permiso previo de dispositivos
     }
   }
 
@@ -2807,7 +3235,6 @@
     el.addEventListener('click', () => {
       audioMatrix[key] = !audioMatrix[key];
       el.classList.toggle('active', audioMatrix[key]);
-      showToast(`${label}: ${audioMatrix[key] ? 'ON' : 'OFF'}`);
     });
   });
 
@@ -2817,7 +3244,6 @@
       if (!trackEl) return;
       trackEl.loop = !trackEl.loop;
       btnAudioLoop.classList.toggle('active', trackEl.loop);
-      showToast(`Loop de pista: ${trackEl.loop ? 'ON' : 'OFF'}`);
     });
   }
 
@@ -2860,6 +3286,11 @@
           syncAudioHudState({ active: false, mode: 'none' });
           showToast('Entrada Live desactivada');
         } else {
+          if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+            const err = new Error('getUserMedia unavailable');
+            err.name = window.isSecureContext ? 'NotSupportedError' : 'SecurityError';
+            throw err;
+          }
           if (globalAudioEl && !globalAudioEl.paused) {
             globalAudioEl.pause();
           }
@@ -2884,7 +3315,9 @@
           showToast(`Audio Live activo: ${refreshedLabel || 'Entrada por defecto'}`, 'cyan');
         }
       } catch (e) {
-        showToast('No se pudo activar la entrada de audio', 'warn');
+        stopLiveAudioStreamOnly();
+        syncAudioHudState({ active: false, mode: 'none' });
+        showToast(formatMediaPermissionError(e, 'audio'), 'warn', 4400, { force: true });
       }
     });
   }
@@ -2903,6 +3336,11 @@
       const autoThru = isVirtualAudioBridge(selectedLabel);
       syncAudioThruState(autoThru, false);
       try {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+          const err = new Error('getUserMedia unavailable');
+          err.name = window.isSecureContext ? 'NotSupportedError' : 'SecurityError';
+          throw err;
+        }
         const aDev = ensureMasterAudioRouting();
         if (aDev && aDev.context && aDev.context.state !== 'running') {
           await aDev.context.resume();
@@ -2917,14 +3355,58 @@
           'cyan'
         );
       } catch (e) {
-        syncAudioHudState({ active: visualEngine.audio.active, mode: visualEngine.audio.mode });
-        showToast('No se pudo capturar el dispositivo de audio seleccionado', 'warn');
+        stopLiveAudioStreamOnly();
+        syncAudioHudState({ active: false, mode: 'none' });
+        showToast(formatMediaPermissionError(e, 'audio'), 'warn', 4400, { force: true });
       }
+    });
+  }
+
+  function waitForAudioReady(audioEl, timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
+      if (!audioEl) {
+        reject(new Error('Reproductor no disponible'));
+        return;
+      }
+      if (audioEl.readyState >= 2) {
+        resolve();
+        return;
+      }
+      let done = false;
+      const cleanup = () => {
+        audioEl.removeEventListener('canplay', onReady);
+        audioEl.removeEventListener('loadeddata', onReady);
+        audioEl.removeEventListener('error', onError);
+        clearTimeout(timer);
+      };
+      const onReady = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve();
+      };
+      const onError = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(new Error('No se pudo decodificar el archivo de audio'));
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve();
+      }, timeoutMs);
+
+      audioEl.addEventListener('canplay', onReady);
+      audioEl.addEventListener('loadeddata', onReady);
+      audioEl.addEventListener('error', onError);
     });
   }
 
   // Local audio file button + hidden <input type="file" accept="audio/*"> (singleton MediaElementAudioSourceNode)
   if (btnLoadAudio && audioFileInput) {
+    const defaultLoadAudioHtml = btnLoadAudio.innerHTML;
     btnLoadAudio.addEventListener('click', () => {
       audioFileInput.click();
     });
@@ -2935,6 +3417,17 @@
         audioFileInput.value = '';
         return;
       }
+      btnLoadAudio.disabled = true;
+      btnLoadAudio.classList.add('is-loading');
+      btnLoadAudio.innerHTML = '<span class="inline-spinner"></span> Cargando';
+      if (audioTrackName) {
+        audioTrackName.textContent = 'Decodificando pista...';
+        audioTrackName.classList.add('is-loading');
+      }
+      if (audioEngineModeBadge) {
+        audioEngineModeBadge.textContent = '⏳ Cargando y decodificando audio...';
+      }
+
       try {
         stopLiveAudioStreamOnly();
         const a = ensureGlobalTrackPlayer();
@@ -2951,6 +3444,8 @@
         globalAudioEl.volume = 1.0;
         globalAudioEl.load();
 
+        await waitForAudioReady(globalAudioEl, 8000);
+
         if (a.context.state !== 'running') {
           await a.context.resume();
         }
@@ -2962,10 +3457,13 @@
         syncAudioHudState({ active: true, mode: 'file' });
         showToast(`🎵 Pista reproduciendo: ${a.fileName}`, 'cyan');
       } catch (e) {
-        console.warn('[Vortex Audio] Error cargando/reproduciendo pista:', e);
         syncAudioHudState({ active: false, mode: 'none' });
-        showToast('No se pudo reproducir el archivo de audio', 'warn');
+        showToast('No se pudo cargar o decodificar la pista. Prueba con MP3, WAV u OGG válido.', 'warn', 4200, { force: true });
       } finally {
+        btnLoadAudio.disabled = false;
+        btnLoadAudio.classList.remove('is-loading');
+        btnLoadAudio.innerHTML = defaultLoadAudioHtml;
+        if (audioTrackName) audioTrackName.classList.remove('is-loading');
         audioFileInput.value = '';
       }
     });
@@ -3010,15 +3508,61 @@
 
   syncAudioHudState({ active: false, mode: 'none' });
 
-  // --- MIDI Learn Mode Toggle & MIDI Note Mapping for Buttons ---
+  // --- MIDI Learn Mode Toggle & DAW / Ableton Note Mapping (Gate & Trigger) ---
   const MIDI_NOTE_STORAGE_KEY = 'vortex_midi_note_mappings';
-  let midiNoteMappings = {}; // { [noteNumber]: buttonId }
+  const GATE_DEFAULT_BUTTON_IDS = new Set(['btnGlitchBurst', 'btnFreeze', 'btnInvert', 'btnPixelCrt']);
+  const ABLETON_NOTE_PRESET = {
+    '36': { targetId: 'btnShowCue1', mode: 'trigger' },   // C1
+    '37': { targetId: 'btnShowCue2', mode: 'trigger' },   // C#1
+    '38': { targetId: 'btnShowCue3', mode: 'trigger' },   // D1
+    '39': { targetId: 'btnShowCue4', mode: 'trigger' },   // D#1
+    '40': { targetId: 'btnShowCue5', mode: 'trigger' },   // E1
+    '41': { targetId: 'btnShowCue6', mode: 'trigger' },   // F1
+    '42': { targetId: 'btnShowCue7', mode: 'trigger' },   // F#1
+    '43': { targetId: 'btnShowCue8', mode: 'trigger' },   // G1
+    '48': { targetId: 'btnBurstFlash', mode: 'trigger' }, // C2 -> Flash (vel-sensible)
+    '49': { targetId: 'btnGlitchBurst', mode: 'gate' },   // C#2 -> Glitch (Gate)
+    '50': { targetId: 'btnInvert', mode: 'gate' },        // D2 -> Invert (Gate)
+    '51': { targetId: 'btnFreeze', mode: 'gate' },        // D#2 -> Freeze (Gate)
+    '52': { targetId: 'btnPixelCrt', mode: 'gate' },      // E2 -> CRT (Gate)
+    '53': { targetId: 'btnPulseToggle', mode: 'trigger' },// F2 -> Pulso (Trigger)
+    '54': { targetId: 'btnSpawnRoadObj', mode: 'trigger' }, // F#2 -> Bioma (Siguiente)
+    '55': { targetId: 'btnAutoFlight3d', mode: 'trigger' }  // G2 -> Auto-Cám (Toggle)
+  };
+
+  let midiNoteMappings = {}; // { [noteNumber]: { targetId, mode: 'gate' | 'trigger' } }
   let waitingMidiLearnButtonId = null;
+  const activeGateNotes = new Map(); // note (number) -> { targetId }
+  let glitchGateSavedKnobs = null;
+  let noteFlashTimer = null;
+  let notePulseFlashTimer = null;
+
+  function getDefaultNoteModeForButton(targetId) {
+    return GATE_DEFAULT_BUTTON_IDS.has(targetId) ? 'gate' : 'trigger';
+  }
+
+  function normalizeNoteMappingEntry(val) {
+    if (typeof val === 'string' && val.trim()) {
+      const targetId = val.trim();
+      return { targetId, mode: getDefaultNoteModeForButton(targetId) };
+    }
+    if (val && typeof val === 'object' && typeof val.targetId === 'string' && val.targetId.trim()) {
+      const targetId = val.targetId.trim();
+      const mode = (val.mode === 'gate' || val.mode === 'trigger')
+        ? val.mode
+        : getDefaultNoteModeForButton(targetId);
+      return { targetId, mode };
+    }
+    return null;
+  }
 
   try {
     const rawNoteMap = JSON.parse(localStorage.getItem(MIDI_NOTE_STORAGE_KEY) || '{}');
     if (rawNoteMap && typeof rawNoteMap === 'object' && !Array.isArray(rawNoteMap)) {
-      midiNoteMappings = rawNoteMap;
+      Object.entries(rawNoteMap).forEach(([noteKey, entryVal]) => {
+        const normalized = normalizeNoteMappingEntry(entryVal);
+        if (normalized) midiNoteMappings[String(noteKey)] = normalized;
+      });
     }
   } catch (e) {
     midiNoteMappings = {};
@@ -3053,20 +3597,208 @@
     });
   }
 
+  function formatMidiNoteBadgeLabel(noteNum) {
+    if (typeof MidiAndBridgeController !== 'undefined' && typeof MidiAndBridgeController.noteToName === 'function') {
+      return MidiAndBridgeController.noteToName(noteNum);
+    }
+    return `N${noteNum}`;
+  }
+
+  function stripNoteBadgeText(btn) {
+    if (!btn) return '';
+    const clone = btn.cloneNode(true);
+    clone.querySelectorAll('.midi-note-badge, .midi-unbind-x').forEach((el) => el.remove());
+    return clone.textContent.replace(/\[(?:N\d+|[A-G]#?-?\d+)\]/g, '').trim();
+  }
+
+  function getLabelForNoteTarget(targetId) {
+    const btn = document.getElementById(targetId);
+    const cleaned = stripNoteBadgeText(btn);
+    if (cleaned) return cleaned;
+    return targetId;
+  }
+
+  function refreshKnobUnbindBadges() {
+    knobList.forEach((knob) => {
+      if (!knob || !knob.container) return;
+      knob.container.querySelectorAll('.midi-unbind-x--knob').forEach((el) => el.remove());
+      if (knob.cc !== null && knob.cc !== undefined) {
+        const xBtn = document.createElement('button');
+        xBtn.type = 'button';
+        xBtn.className = 'midi-unbind-x midi-unbind-x--knob';
+        xBtn.setAttribute('data-unbind-type', 'cc');
+        xBtn.setAttribute('data-unbind-target', knob.id);
+        xBtn.setAttribute('aria-label', `Desvincular CC ${knob.cc} de ${knob.label}`);
+        xBtn.title = `Desvincular CC ${knob.cc} (${knob.label})`;
+        xBtn.textContent = '×';
+        knob.container.appendChild(xBtn);
+      }
+    });
+  }
+
+  function renderActiveMidiMappingsList() {
+    const listEl = document.getElementById('midiActiveMappingsList');
+    const countEl = document.getElementById('midiMappingsCount');
+    if (!listEl && !countEl) return;
+
+    const items = [];
+    Object.entries(midiNoteMappings)
+      .sort((a, b) => (parseInt(a[0], 10) || 0) - (parseInt(b[0], 10) || 0))
+      .forEach(([noteStr, rawEntry]) => {
+        const entry = normalizeNoteMappingEntry(rawEntry);
+        if (!entry) return;
+        const noteNum = parseInt(noteStr, 10);
+        const noteName = Number.isNaN(noteNum) ? `N${noteStr}` : formatMidiNoteBadgeLabel(noteNum);
+        const modeLabel = entry.mode === 'gate' ? 'Gate' : 'Trigger';
+        items.push({
+          kind: 'note',
+          key: String(noteStr),
+          label: getLabelForNoteTarget(entry.targetId),
+          meta: `Nota ${noteName} (${noteStr}) · ${modeLabel}`
+        });
+      });
+
+    if (midiBridge && typeof midiBridge.getActiveCcMappings === 'function') {
+      midiBridge.getActiveCcMappings().forEach((ccItem) => {
+        items.push({
+          kind: 'cc',
+          key: ccItem.targetId,
+          label: ccItem.label,
+          meta: `CC ${ccItem.cc}`
+        });
+      });
+    }
+
+    if (countEl) countEl.textContent = String(items.length);
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'midi-mappings-empty';
+      empty.textContent = 'Sin controles MIDI vinculados';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    items.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'midi-mapping-item';
+
+      const textSpan = document.createElement('span');
+      textSpan.className = 'midi-mapping-item-text';
+      textSpan.innerHTML = '';
+      const lblNode = document.createTextNode(`${item.label} ← `);
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'midi-mapping-item-meta';
+      metaSpan.textContent = item.meta;
+      textSpan.appendChild(lblNode);
+      textSpan.appendChild(metaSpan);
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'midi-mapping-remove-btn';
+      rmBtn.setAttribute('data-unbind-type', item.kind);
+      if (item.kind === 'note') rmBtn.setAttribute('data-unbind-note', item.key);
+      else rmBtn.setAttribute('data-unbind-target', item.key);
+      rmBtn.setAttribute('aria-label', `Desvincular ${item.label}`);
+      rmBtn.title = `Desvincular ${item.label}`;
+      rmBtn.textContent = '×';
+
+      row.appendChild(textSpan);
+      row.appendChild(rmBtn);
+      listEl.appendChild(row);
+    });
+  }
+
   function refreshMidiNoteBadges() {
     ensureMappableButtonIds();
-    document.querySelectorAll('.midi-note-badge').forEach(el => el.remove());
+    document.querySelectorAll('.midi-note-badge, .midi-unbind-x--note').forEach(el => el.remove());
+    document.querySelectorAll('.has-midi-note').forEach(el => el.classList.remove('has-midi-note'));
 
-    Object.entries(midiNoteMappings).forEach(([noteStr, buttonId]) => {
-      if (!buttonId) return;
-      const btn = document.getElementById(buttonId);
+    Object.entries(midiNoteMappings).forEach(([noteStr, rawEntry]) => {
+      const entry = normalizeNoteMappingEntry(rawEntry);
+      if (!entry) return;
+      const btn = document.getElementById(entry.targetId);
       if (!btn) return;
+      btn.classList.add('has-midi-note');
+      const noteNum = parseInt(noteStr, 10);
+      const noteName = Number.isNaN(noteNum) ? `N${noteStr}` : formatMidiNoteBadgeLabel(noteNum);
+      const modeTag = entry.mode === 'gate' ? 'Gate' : 'Trigger';
+
       const badge = document.createElement('span');
       badge.className = 'midi-note-badge';
-      badge.textContent = `[N${noteStr}]`;
-      badge.title = `Nota MIDI #${noteStr} asignada desde Purr Data`;
+      badge.textContent = `[${noteName}]`;
+      badge.title = `Nota MIDI ${noteName} (${noteStr}) · Modo ${modeTag}`;
       btn.appendChild(badge);
+
+      if (!btn.querySelector(`.midi-unbind-x--note[data-unbind-note="${noteStr}"]`)) {
+        const xBtn = document.createElement('span');
+        xBtn.className = 'midi-unbind-x midi-unbind-x--note';
+        xBtn.setAttribute('role', 'button');
+        xBtn.setAttribute('data-unbind-type', 'note');
+        xBtn.setAttribute('data-unbind-note', String(noteStr));
+        xBtn.title = `Desvincular ${noteName} (${noteStr})`;
+        xBtn.textContent = '×';
+        btn.appendChild(xBtn);
+      }
     });
+
+    refreshKnobUnbindBadges();
+    renderActiveMidiMappingsList();
+  }
+
+  function unbindMidiNote(noteStr, silent = false) {
+    const key = String(noteStr);
+    const entry = normalizeNoteMappingEntry(midiNoteMappings[key]);
+    if (!entry) return false;
+
+    const noteNum = parseInt(key, 10);
+    if (!Number.isNaN(noteNum)) {
+      disengageGateFxForNote(noteNum);
+    }
+    if (entry.mode === 'gate') {
+      setGateFxState(entry.targetId, false, 0);
+    }
+
+    const label = getLabelForNoteTarget(entry.targetId);
+    delete midiNoteMappings[key];
+    persistMidiNoteMappings();
+    refreshMidiNoteBadges();
+    if (!silent) {
+      showToast(`✕ Nota desvinculada de "${label}"`, 'info', 1600);
+    }
+    return true;
+  }
+
+  function unbindMidiNotesForButton(buttonId, silent = false) {
+    const matchingKeys = Object.keys(midiNoteMappings).filter((k) => {
+      const entry = normalizeNoteMappingEntry(midiNoteMappings[k]);
+      return entry && entry.targetId === buttonId;
+    });
+    if (matchingKeys.length === 0) return false;
+    const label = getLabelForNoteTarget(buttonId);
+    matchingKeys.forEach((k) => unbindMidiNote(k, true));
+    if (!silent) {
+      showToast(`✕ Nota desvinculada de "${label}"`, 'info', 1600);
+    }
+    return true;
+  }
+
+  function unbindMidiCC(targetId, silent = false) {
+    if (!midiBridge || !targetId) return false;
+    let label = targetId;
+    if (knobs[targetId]) label = knobs[targetId].label || targetId;
+    else if (midiBridge.params && midiBridge.params.has(targetId)) {
+      label = midiBridge.params.get(targetId).label || targetId;
+    }
+    const removed = midiBridge.clearMapping(targetId);
+    refreshKnobUnbindBadges();
+    renderActiveMidiMappingsList();
+    if (removed && !silent) {
+      showToast(`✕ CC desvinculado de "${label}"`, 'info', 1600);
+    }
+    return removed;
   }
 
   function clearWaitingMidiLearnButton() {
@@ -3076,10 +3808,183 @@
     });
   }
 
-  function handleIncomingMidiNote(noteRaw, velocityRaw) {
-    const note = parseInt(noteRaw, 10);
-    const velocity = velocityRaw !== undefined ? parseInt(velocityRaw, 10) : 127;
-    if (Number.isNaN(note) || Number.isNaN(velocity)) return;
+  function setGateFxState(targetId, active, velocity = 127) {
+    const velNorm = Math.max(0.2, Math.min(1.0, (Number(velocity) || 127) / 127.0));
+    if (targetId === 'btnGlitchBurst') {
+      if (active) {
+        if (!glitchGateSavedKnobs) {
+          glitchGateSavedKnobs = {
+            displace: knobs['displace'] ? knobs['displace'].value : 0.15,
+            chroma: knobs['chroma'] ? knobs['chroma'].value : 0.2
+          };
+        }
+        knobs['displace']?.setValue(Math.max(glitchGateSavedKnobs.displace, 0.50 + velNorm * 0.40), true, 'midi');
+        knobs['chroma']?.setValue(Math.max(glitchGateSavedKnobs.chroma, 0.55 + velNorm * 0.40), true, 'midi');
+        if (visualEngine) visualEngine.triggerBurst(velNorm);
+        if (btnGlitchBurst) {
+          btnGlitchBurst.classList.add('active', 'is-firing');
+          emitTdTriggerForButton(btnGlitchBurst, true, velNorm);
+        }
+      } else {
+        if (glitchGateSavedKnobs) {
+          knobs['displace']?.setValue(glitchGateSavedKnobs.displace, true, 'midi');
+          knobs['chroma']?.setValue(glitchGateSavedKnobs.chroma, true, 'midi');
+          glitchGateSavedKnobs = null;
+        }
+        if (btnGlitchBurst) {
+          btnGlitchBurst.classList.remove('active', 'is-firing');
+          emitTdTriggerForButton(btnGlitchBurst, false, 0);
+        }
+      }
+      return;
+    }
+
+    if (targetId === 'btnFreeze') {
+      isFrozen = active;
+      if (btnFreeze) {
+        btnFreeze.classList.toggle('active', active);
+        emitTdTriggerForButton(btnFreeze, active, active ? 1 : 0);
+      }
+      if (visualEngine) visualEngine.params.freeze = active;
+      return;
+    }
+
+    if (targetId === 'btnInvert') {
+      isInverted = active;
+      if (btnInvert) {
+        btnInvert.classList.toggle('active', active);
+        emitTdTriggerForButton(btnInvert, active, active ? 1 : 0);
+      }
+      if (visualEngine) visualEngine.params.invert = active;
+      return;
+    }
+
+    if (targetId === 'btnPixelCrt') {
+      pixelCrtActive = active;
+      if (btnPixelCrt) {
+        btnPixelCrt.classList.toggle('active', active);
+        emitTdTriggerForButton(btnPixelCrt, active, active ? 1 : 0);
+      }
+      if (visualEngine) visualEngine.params.pixelCrt = active;
+      return;
+    }
+
+    const btn = document.getElementById(targetId);
+    if (btn) {
+      const isBtnActive = btn.classList.contains('active');
+      isMidiTriggeredAction = true;
+      try {
+        if (active && !isBtnActive) btn.click();
+        else if (!active && isBtnActive) btn.click();
+      } finally {
+        isMidiTriggeredAction = false;
+      }
+    }
+  }
+
+  function engageGateFx(targetId, velocity, note) {
+    activeGateNotes.set(note, { targetId });
+    setGateFxState(targetId, true, velocity);
+  }
+
+  function disengageGateFxForNote(note) {
+    const held = activeGateNotes.get(note);
+    if (!held) return;
+    activeGateNotes.delete(note);
+    const stillHeld = Array.from(activeGateNotes.values()).some((item) => item.targetId === held.targetId);
+    if (!stillHeld) {
+      setGateFxState(held.targetId, false, 0);
+    }
+  }
+
+  function releaseAllGateFx(reason = 'panic') {
+    if (activeGateNotes.size === 0 && !glitchGateSavedKnobs) return;
+    const heldTargets = new Set(Array.from(activeGateNotes.values()).map((item) => item.targetId));
+    activeGateNotes.clear();
+    if (glitchGateSavedKnobs) heldTargets.add('btnGlitchBurst');
+    heldTargets.forEach((targetId) => setGateFxState(targetId, false, 0));
+  }
+
+  function triggerNoteFx(targetId, velocity = 127) {
+    const velNorm = Math.max(0.15, Math.min(1.0, (Number(velocity) || 127) / 127.0));
+
+    if (targetId === 'btnBurstFlash') {
+      if (visualEngine) visualEngine.triggerBurst(velNorm);
+      midiVelEnvTarget = Math.max(midiVelEnvTarget, velNorm * 0.85);
+      if (btnBurstFlash) {
+        btnBurstFlash.classList.add('is-firing');
+        if (noteFlashTimer) clearTimeout(noteFlashTimer);
+        noteFlashTimer = setTimeout(() => {
+          btnBurstFlash.classList.remove('is-firing');
+        }, Math.round(140 + velNorm * 140));
+        emitTdTriggerForButton(btnBurstFlash, true, velNorm);
+      }
+      return;
+    }
+
+    if (targetId === 'btnPulseToggle') {
+      midiPulseTriggerEnv = Math.max(midiPulseTriggerEnv, velNorm);
+      if (btnPulseToggle) {
+        btnPulseToggle.classList.add('is-firing');
+        if (notePulseFlashTimer) clearTimeout(notePulseFlashTimer);
+        notePulseFlashTimer = setTimeout(() => {
+          btnPulseToggle.classList.remove('is-firing');
+        }, 160);
+        emitTdTriggerForButton(btnPulseToggle, true, velNorm);
+      }
+      return;
+    }
+
+    const cueMatch = /^btnShowCue(\d+)$/.exec(targetId);
+    if (cueMatch && applyShowSceneFn) {
+      const idx = Math.max(0, Math.min(7, parseInt(cueMatch[1], 10) - 1));
+      applyShowSceneFn(idx, 'midi');
+      return;
+    }
+
+    const targetBtn = document.getElementById(targetId);
+    if (targetBtn) {
+      if (targetId === 'btnSpawnRoadObj') {
+        midiPulseTriggerEnv = Math.max(midiPulseTriggerEnv, velNorm * 0.55);
+      }
+      isMidiTriggeredAction = true;
+      try {
+        targetBtn.click();
+      } finally {
+        isMidiTriggeredAction = false;
+      }
+    }
+  }
+
+  function applyAbletonNotePreset() {
+    releaseAllGateFx('preset_load');
+    midiNoteMappings = {};
+    Object.entries(ABLETON_NOTE_PRESET).forEach(([k, v]) => {
+      midiNoteMappings[k] = { ...v };
+    });
+    persistMidiNoteMappings();
+    refreshMidiNoteBadges();
+    showToast('🎛️ Mapa Ableton cargado: C1–G1 (CUE 1–8) · C2–G2 (FX)', 'cyan', 2000);
+  }
+
+  function clearMidiNoteMappings(silent = false) {
+    releaseAllGateFx('clear_notes');
+    midiNoteMappings = {};
+    persistMidiNoteMappings();
+    refreshMidiNoteBadges();
+    if (!silent) {
+      showToast('✕ Notas MIDI eliminadas', 'info', 1600);
+    }
+  }
+
+  function handleIncomingMidiNoteEvent(payload) {
+    if (!payload) return;
+    const note = parseInt(payload.note, 10);
+    const velocity = parseInt(payload.velocity, 10) || 0;
+    const channel = parseInt(payload.channel, 10) || 1;
+    const isNoteOn = Boolean(payload.isNoteOn && velocity > 0);
+    const noteName = payload.noteName || formatMidiNoteBadgeLabel(note);
+    if (Number.isNaN(note)) return;
 
     if (midiLed) {
       midiLed.className = 'status-led online';
@@ -3090,21 +3995,39 @@
         midiLed.style.boxShadow = '';
       }, 70);
     }
+
+    const mappedEntry = normalizeNoteMappingEntry(midiNoteMappings[String(note)] || midiNoteMappings[note]);
+    const mappedBtn = mappedEntry ? document.getElementById(mappedEntry.targetId) : null;
+    const mappedName = mappedBtn ? stripNoteBadgeText(mappedBtn) : '';
+
     if (midiActivityBadge) {
       midiActivityBadge.hidden = false;
-      midiActivityBadge.textContent = `NOTE ${note} · vel ${velocity}`;
+      midiActivityBadge.textContent = isNoteOn
+        ? `${noteName} · vel ${velocity}`
+        : `OFF ${noteName}`;
     }
 
-    // 1. MIDI Learn Assignment when a button is waiting for a pad hit
-    if (midiBridge && midiBridge.isMidiLearnActive && waitingMidiLearnButtonId) {
-      if (velocity <= 0) return; // Ignore Note-Off while learning
-      const targetId = waitingMidiLearnButtonId;
+    updateMidiMonitor(
+      isNoteOn
+        ? `CH ${channel} · Nota ${noteName} (${note}) · Vel ${velocity}${mappedName ? ` → ${mappedName}` : ''}`
+        : `CH ${channel} · Off ${noteName} (${note})`,
+      isNoteOn
+    );
 
-      // Remove any stale note previously bound to the same button
+    // 1. MIDI Learn Assignment when a button is waiting for a note
+    if (midiBridge && midiBridge.isMidiLearnActive && waitingMidiLearnButtonId && payload.matchesDaw) {
+      if (!isNoteOn) return;
+      const targetId = waitingMidiLearnButtonId;
+      const cfg = midiBridge.getSettings();
+      const chosenMode = (cfg.noteLearnMode === 'gate' || cfg.noteLearnMode === 'trigger')
+        ? cfg.noteLearnMode
+        : getDefaultNoteModeForButton(targetId);
+
       Object.keys(midiNoteMappings).forEach((k) => {
-        if (midiNoteMappings[k] === targetId) delete midiNoteMappings[k];
+        const cur = normalizeNoteMappingEntry(midiNoteMappings[k]);
+        if (cur && cur.targetId === targetId) delete midiNoteMappings[k];
       });
-      midiNoteMappings[String(note)] = targetId;
+      midiNoteMappings[String(note)] = { targetId, mode: chosenMode };
       persistMidiNoteMappings();
 
       clearWaitingMidiLearnButton();
@@ -3114,29 +4037,90 @@
       if (popLearnBtn) popLearnBtn.classList.remove('active');
       refreshMidiNoteBadges();
 
-      const mappedBtn = document.getElementById(targetId);
-      const btnText = mappedBtn ? mappedBtn.textContent.replace(/\[N\d+\]/g, '').trim() : targetId;
-      showToast(`🎹 Nota MIDI #${note} asignada a "${btnText}"`, 'cyan');
+      const targetBtnEl = document.getElementById(targetId);
+      const btnText = stripNoteBadgeText(targetBtnEl) || targetId;
+      showToast(`🎹 Nota ${noteName} (${note}) → "${btnText}" [${chosenMode.toUpperCase()}]`, 'cyan');
       return;
     }
 
-    // 2. Normal Live Trigger: velocity > 0 triggers bioPulse peak in 3D world + native .click() on mapped button
-    if (velocity > 0) {
+    // 2. Bio-Input Note Peak (respects isolated Bio Port/Channel; avoids hijacking mapped DAW FX unless Bio is isolated)
+    const bioIsolated = midiBridge && typeof midiBridge.isBioIsolated === 'function' && midiBridge.isBioIsolated();
+    if (isNoteOn && payload.matchesBio && (bioIsolated || !mappedEntry)) {
       if (typeof triggerBioPulsePeak === 'function') {
         triggerBioPulsePeak(velocity);
       }
-      const mappedId = midiNoteMappings[String(note)] || midiNoteMappings[note];
-      if (mappedId) {
-        const targetBtn = document.getElementById(mappedId);
-        if (targetBtn) {
-          targetBtn.click();
+    }
+
+    // 3. DAW Note FX (Gate & Trigger) + Melodic Modulation (Pitch + Velocity)
+    if (!payload.matchesDaw) return;
+
+    if (mappedEntry) {
+      if (mappedEntry.mode === 'gate') {
+        if (isNoteOn) engageGateFx(mappedEntry.targetId, velocity, note);
+        else disengageGateFxForNote(note);
+      } else if (isNoteOn) {
+        triggerNoteFx(mappedEntry.targetId, velocity);
+      }
+    } else if (!isNoteOn) {
+      disengageGateFxForNote(note);
+    }
+
+    if (isNoteOn) {
+      const cfg = midiBridge.getSettings();
+      if (cfg.pitchTarget && cfg.pitchTarget !== 'off') {
+        const pNorm = Math.max(0.0, Math.min(1.0, (note - 36) / (84 - 36)));
+        if (!midiPitchHasSignal) {
+          midiPitchSmoothed = pNorm;
         }
+        midiPitchTargetNorm = pNorm;
+        midiPitchHasSignal = true;
+        lastPitchNoteTs = performance.now();
+      }
+      if (cfg.velImpactEnabled) {
+        midiVelEnvTarget = Math.max(midiVelEnvTarget, Math.max(0.05, Math.min(1.0, velocity / 127.0)));
       }
     }
   }
 
-  // Capture clicks on buttons while MIDI Learn is active to arm them instead of running their action
+  // Unbind X badge click/mousedown capture & right-click button unbind
+  document.addEventListener('mousedown', (e) => {
+    const unbindEl = e.target && e.target.closest ? e.target.closest('.midi-unbind-x') : null;
+    if (!unbindEl) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    e.stopPropagation();
+  }, true);
+
+  document.addEventListener('contextmenu', (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest('button[id]') : null;
+    if (!btn || !btn.id) return;
+    if (btn.closest('.hud-popover')) return;
+    const hasNote = Object.values(midiNoteMappings).some((raw) => {
+      const entry = normalizeNoteMappingEntry(raw);
+      return entry && entry.targetId === btn.id;
+    });
+    if (!hasNote) return;
+    e.preventDefault();
+    e.stopPropagation();
+    unbindMidiNotesForButton(btn.id);
+  }, true);
+
+  // Capture clicks on buttons while MIDI Learn is active to arm/unbind them instead of running their action
   document.addEventListener('click', (e) => {
+    const unbindEl = e.target && e.target.closest ? e.target.closest('.midi-unbind-x') : null;
+    if (unbindEl) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      const kind = unbindEl.getAttribute('data-unbind-type');
+      if (kind === 'note') {
+        unbindMidiNote(unbindEl.getAttribute('data-unbind-note'));
+      } else if (kind === 'cc') {
+        unbindMidiCC(unbindEl.getAttribute('data-unbind-target'));
+      }
+      return;
+    }
+
     if (!midiBridge || !midiBridge.isMidiLearnActive) return;
     if (e.target && e.target.closest && e.target.closest('.param-learn-btn, .knob-cc-badge, .modular-knob')) {
       return;
@@ -3183,24 +4167,31 @@
     if (!alreadyWaiting) {
       waitingMidiLearnButtonId = btn.id;
       btn.classList.add('midi-learn-waiting');
-      const cleanName = btn.textContent.replace(/\[N\d+\]/g, '').trim() || btn.id;
-      showToast(`🎹 Esperando Nota MIDI para "${cleanName}"...`, 'warn');
+      const cleanName = stripNoteBadgeText(btn) || btn.id;
+      showToast(`🎹 Esperando Nota MIDI para "${cleanName}" (Delete quita mapeo)`, 'warn', 2000);
     }
   }, true);
 
   function handleGlobalMidiLearnToggle() {
+    if (!midiBridge || !midiBridge.midiSupported) {
+      showToast('MIDI no disponible en este navegador — usa Chrome/Edge', 'warn', 3500, { force: true });
+      return;
+    }
     const active = midiBridge.toggleMidiLearn();
     if (btnMidiLearn) btnMidiLearn.classList.toggle('active', active);
     const popLearnBtn = document.getElementById('btnMidiLearnPopover');
     if (popLearnBtn) popLearnBtn.classList.toggle('active', active);
     if (!active) {
       clearWaitingMidiLearnButton();
+    } else {
+      refreshMidiNoteBadges();
     }
     showToast(
       active
-        ? '🎹 MIDI Learn activo: haz clic en cualquier perilla, slider o CUE y mueve tu controlador MIDI'
+        ? '🎹 MIDI Learn activo: clic asigna, × o clic derecho desvincula'
         : 'MIDI Learn finalizado',
-      'warn'
+      active ? 'warn' : 'info',
+      1800
     );
   }
 
@@ -3253,12 +4244,6 @@
       btnAutoFlight3d.classList.toggle('active', nextState);
       btnAutoFlight3d.setAttribute('aria-pressed', String(nextState));
       btnAutoFlight3d.textContent = nextState ? '🚀 Auto-Cám' : '🎮 Manual';
-      showToast(
-        nextState
-          ? '🚀 Auto-Viaje 3D activado (combinado con WASD + Mouse + MIDI)'
-          : '🎮 Auto-Viaje 3D pausado: control manual WASD / Mouse / MIDI',
-        nextState ? 'cyan' : 'info'
-      );
     });
   }
 
@@ -3336,13 +4321,13 @@
       btnFreeze.classList.toggle('active', isFrozen);
       if (visualEngine) visualEngine.params.freeze = isFrozen;
       emitTdTriggerForButton(btnFreeze, isFrozen, isFrozen ? 1 : 0);
-      showToast(isFrozen ? 'Imagen Congelada' : 'Reproduciendo animación');
     });
   }
 
   // 2. Displace: Clean Preset
   if (btnClean) {
     btnClean.addEventListener('click', () => {
+      releaseAllGateFx('clean');
       isFrozen = false;
       if (btnFreeze) btnFreeze.classList.remove('active');
       isInverted = false;
@@ -3366,7 +4351,6 @@
         midiBridge.sendTdTrigger({ id: 'fx_pixel_crt', action: 'fx_pixel_crt', state: false, value: 0 });
       }
       emitTdTriggerForButton(btnClean, true);
-      showToast('Efectos sutiles: Imagen limpia y reconocible', 'cyan');
     });
   }
 
@@ -3377,12 +4361,6 @@
       btnLockBpm.classList.toggle('active', bpmLocked);
       btnLockBpm.setAttribute('aria-pressed', String(bpmLocked));
       btnLockBpm.textContent = bpmLocked ? '🔒' : '🔓';
-      showToast(
-        bpmLocked
-          ? '🔒 BPM Maestro bloqueado entre escenas y Auto-Show'
-          : '🔓 BPM libre: cada Cue podrá cambiar la velocidad',
-        bpmLocked ? 'cyan' : 'info'
-      );
     });
   }
 
@@ -3396,12 +4374,6 @@
         visualEngine.setPulseEnabled(pulseEnabled);
       }
       emitTdTriggerForButton(btnPulseToggle, pulseEnabled, pulseEnabled ? 1 : 0);
-      showToast(
-        pulseEnabled
-          ? `Pulso rítmico ACTIVADO (${currentBpm} BPM · x${beatMultiplier} · ${waveShape.toUpperCase()})`
-          : 'Pulso rítmico DESACTIVADO (imagen estable sin parpadeo)',
-        pulseEnabled ? 'cyan' : 'info'
-      );
     });
   }
 
@@ -3426,7 +4398,6 @@
         currentBpm = calculatedBpm;
         knobs['bpm']?.setValue(calculatedBpm, true, 'ui');
         beatPhase = Math.floor(beatPhase);
-        showToast(`Tempo Tap: ${calculatedBpm} BPM`, 'cyan');
       }
       emitTdTriggerForButton(btnTapBPM, true, currentBpm);
       btnTapBPM.style.borderColor = 'var(--accent-amber)';
@@ -3440,8 +4411,6 @@
       beatMultiplier = Number(selectBeatDivision.value) || 1;
       if (visualEngine) visualEngine.setBeatMultiplier(beatMultiplier);
       emitTdTriggerForButton(selectBeatDivision, true, beatMultiplier);
-      const label = selectBeatDivision.selectedOptions[0]?.textContent || `x${beatMultiplier}`;
-      showToast(`División de pulso: ${label}`);
     });
   }
 
@@ -3451,7 +4420,6 @@
       waveShape = selectWaveShape.value || 'sine';
       if (visualEngine) visualEngine.setWaveShape(waveShape);
       emitTdTriggerForButton(selectWaveShape, true, waveShape);
-      showToast(`Forma de onda: ${waveShape.toUpperCase()}`);
     });
   }
 
@@ -3460,12 +4428,6 @@
     clockAdvanceMode = (mode === 'kick') ? 'kick' : 'bpm';
     if (btnClockBpm) btnClockBpm.classList.toggle('active', clockAdvanceMode === 'bpm');
     if (btnClockKick) btnClockKick.classList.toggle('active', clockAdvanceMode === 'kick');
-    showToast(
-      clockAdvanceMode === 'kick'
-        ? '🥁 Secuenciador sincronizado a golpes de Bass/Kick'
-        : '⏱️ Secuenciador sincronizado al Tempo BPM',
-      'cyan'
-    );
   }
   if (btnClockBpm) btnClockBpm.addEventListener('click', () => setClockAdvanceMode('bpm'));
   if (btnClockKick) btnClockKick.addEventListener('click', () => setClockAdvanceMode('kick'));
@@ -3484,7 +4446,6 @@
       btnLfoTarget.textContent = target.label;
       if (visualEngine) visualEngine.setLfoTarget(target.value);
       emitTdTriggerForButton(btnLfoTarget, true, target.value);
-      showToast(`Reloj modula: ${target.label}`, 'cyan');
     });
   }
 
@@ -3504,12 +4465,6 @@
           value: pixelCrtActive ? 1 : 0
         });
       }
-      showToast(
-        pixelCrtActive
-          ? '🌀 Efecto Pixel / CRT reactivo al bajo: ON'
-          : '🌀 Efecto Pixel / CRT: OFF',
-        pixelCrtActive ? 'cyan' : 'info'
-      );
     });
   }
 
@@ -3730,7 +4685,7 @@
       const sample = sampleMediaList.find(s => s.id === src.sampleId);
       candidate = sample ? (sample.thumb || sample.file) : null;
     } else if (src.kind === 'api_video') {
-      candidate = src.thumb || 'media/thumbs/city.jpg';
+      candidate = src.thumb || makeFallbackVideoThumbSvg(src.name || src.sourceName || 'CLIP');
     } else if (isCustomMediaSource(src)) {
       const customItem = customMediaList.find(m => m.id === src.sampleId);
       candidate = (customItem && (customItem.thumb || customItem.dataUrl || (customItem.mediaType === 'image' ? (customItem.uploadPath || customItem.file) : null)))
@@ -4089,7 +5044,7 @@
         src: src.src || src.file,
         file: src.file || src.src,
         url: src.src || src.file,
-        thumb: src.thumb || 'media/thumbs/city.jpg',
+        thumb: src.thumb || makeFallbackVideoThumbSvg(src.name || src.sourceName || 'CLIP'),
         theme: src.theme || 'galaxy'
       };
       loadSampleImage(apiItem, true);
@@ -4178,15 +5133,6 @@
 
     syncCueEditInputs(scene, origin !== 'name_edit');
     updateSeqStatusUI();
-    if (origin !== 'seq' && origin !== 'assign') {
-      showToast(
-        activeEngine === 'td'
-          ? `🎬 CUE ${idx + 1} (${scene.name || scene.sourceName || 'Custom'}) activado`
-          : `🎬 CUE ${idx + 1} (${scene.name || scene.sourceName || 'Custom'}) · Cargado en motor WebGL`,
-        'cyan',
-        1400
-      );
-    }
   }
 
   function saveCue(cueIndex = activeSceneIndex) {
@@ -4274,36 +5220,30 @@
         applyShowScene(activeSceneIndex, 'seq');
       }
       updateSeqStatusUI();
-      showToast(
-        autoShowEnabled
-          ? '🚀 Auto-Show activo: adaptando escenas y FX al nivel de energía de audio'
-          : '🚀 Auto-Show desactivado',
-        autoShowEnabled ? 'cyan' : 'info'
-      );
     });
+  }
+
+  function setSequencerPlaying(nextState, origin = 'ui') {
+    const next = Boolean(nextState);
+    if (seqPlaying === next && origin === 'midi_clock') return;
+    seqPlaying = next;
+    seqBeatAccumulator = 0;
+    seqSecondAccumulator = 0;
+    if (!seqPlaying && updateCueProgressBarFn) updateCueProgressBarFn(-1, 0);
+    if (btnSeqPlay) {
+      btnSeqPlay.classList.toggle('active', seqPlaying);
+      btnSeqPlay.textContent = seqPlaying ? '⏹ Stop' : '▶ Seq';
+    }
+    if (seqPlaying) {
+      stopWebcam();
+      applyShowScene(activeSceneIndex, origin === 'midi_clock' ? 'midi' : 'seq');
+    }
+    updateSeqStatusUI();
   }
 
   if (btnSeqPlay) {
     btnSeqPlay.addEventListener('click', () => {
-      seqPlaying = !seqPlaying;
-      seqBeatAccumulator = 0;
-      seqSecondAccumulator = 0;
-      if (!seqPlaying && updateCueProgressBarFn) updateCueProgressBarFn(-1, 0);
-      btnSeqPlay.classList.toggle('active', seqPlaying);
-      btnSeqPlay.textContent = seqPlaying ? '⏹ Stop' : '▶ Seq';
-      if (seqPlaying) {
-        stopWebcam();
-        applyShowScene(activeSceneIndex, 'seq');
-      }
-      updateSeqStatusUI();
-      const curCue = showScenes[activeSceneIndex];
-      const durInfo = `${Math.max(1, Number(curCue?.duration) || 16)} ${curCue?.durationUnit === 'seconds' ? 'seg' : 'Beats'}`;
-      showToast(
-        seqPlaying
-          ? `▶ Secuenciador en vivo (Cue ${activeSceneIndex + 1}: ${durInfo})`
-          : '⏹ Secuenciador detenido',
-        seqPlaying ? 'cyan' : 'info'
-      );
+      setSequencerPlaying(!seqPlaying, 'ui');
     });
   }
 
@@ -4481,6 +5421,7 @@
 
   // --- Emergency Visual Engine & Controls Reset (keeps music playing uninterrupted) ---
   function resetVisualsAndUnfreeze() {
+    releaseAllGateFx('reset');
     const trackEl = globalAudioEl || (visualEngine && visualEngine.audio && visualEngine.audio.element);
     const wasTrackPlaying = Boolean(trackEl && trackEl.src && !trackEl.paused && !trackEl.ended);
 
@@ -4643,11 +5584,7 @@
         visualEngine.threeEngine.spawnRoadObject(true);
       }
       if (typeof visualEngine.threeEngine.cycleBiome === 'function') {
-        const nextBiomeName = visualEngine.threeEngine.cycleBiome(true);
-        const worldLabel = visualEngine.threeEngine.worldNames[visualEngine.threeEngine.worldIndex] || '3D';
-        showToast(`🎲 ${worldLabel} · Bioma: ${nextBiomeName || 'Transición'}`, 'cyan', 1700);
-      } else {
-        showToast('🎲 Bioma actualizado en Mundo 3D', 'cyan', 1400);
+        visualEngine.threeEngine.cycleBiome(true);
       }
     });
   }
@@ -4940,10 +5877,7 @@
     });
   }
 
-  // --- Cloud APIs Integration (Token Auth: Weather -> Visuals + Cloud Video Search) ---
-  const weatherTokenInput = document.getElementById('weatherTokenInput');
-  const giphyTokenInput = document.getElementById('giphyTokenInput');
-  const apiTokenStatusPill = document.getElementById('apiTokenStatusPill');
+  // --- Open-Access Cloud Integration (Open-Meteo Weather + Demo Loops + Keyless Public Media) ---
   const apiWeatherCityInput = document.getElementById('apiWeatherCityInput');
   const btnSyncWeather = document.getElementById('btnSyncWeather');
   const weatherStatusBadge = document.getElementById('weatherStatusBadge');
@@ -4951,44 +5885,46 @@
   const btnSearchApiVideos = document.getElementById('btnSearchApiVideos');
   const apiVideoResultsGrid = document.getElementById('apiVideoResultsGrid');
 
-  const WEATHER_TOKEN_STORAGE_KEY = 'vortex_weather_token_v1';
-  const GIPHY_TOKEN_STORAGE_KEY = 'vortex_giphy_token_v1';
-
-  const syncTokenStatusBadge = () => {
-    const wTok = (weatherTokenInput && weatherTokenInput.value.trim()) || '';
-    const gTok = (giphyTokenInput && giphyTokenInput.value.trim()) || '';
-    try {
-      localStorage.setItem(WEATHER_TOKEN_STORAGE_KEY, wTok);
-      localStorage.setItem(GIPHY_TOKEN_STORAGE_KEY, gTok);
-    } catch (e) { }
-    if (apiTokenStatusPill) {
-      if (wTok && gTok) {
-        apiTokenStatusPill.textContent = '🟢 Clima + GIPHY';
-      } else if (wTok) {
-        apiTokenStatusPill.textContent = '🟢 Clima';
-      } else if (gTok) {
-        apiTokenStatusPill.textContent = '🟢 GIPHY';
-      } else {
-        apiTokenStatusPill.textContent = '🟢 Cloud';
-      }
+  const BUILTIN_DEMO_LOOPS = [
+    {
+      id: 'demo_loop_neon_pulse',
+      title: '⚡ Neon Pulse',
+      url: 'builtin://neon_pulse',
+      mediaType: 'video',
+      isBuiltinLoop: true,
+      theme: 'neon_pulse',
+      thumb: makeFallbackVideoThumbSvg('NEON PULSE')
+    },
+    {
+      id: 'demo_loop_cyber_ocean',
+      title: '🌊 Cyber Ocean',
+      url: 'builtin://cyber_ocean',
+      mediaType: 'video',
+      isBuiltinLoop: true,
+      theme: 'cyber_ocean',
+      thumb: makeFallbackVideoThumbSvg('CYBER OCEAN')
+    },
+    {
+      id: 'demo_loop_nebula_drift',
+      title: '🌌 Nebula Drift',
+      url: 'builtin://nebula_drift',
+      mediaType: 'video',
+      isBuiltinLoop: true,
+      theme: 'nebula_drift',
+      thumb: makeFallbackVideoThumbSvg('NEBULA DRIFT')
+    },
+    {
+      id: 'demo_loop_grid_horizon',
+      title: '🔺 Grid Horizon',
+      url: 'builtin://grid_horizon',
+      mediaType: 'video',
+      isBuiltinLoop: true,
+      theme: 'grid_horizon',
+      thumb: makeFallbackVideoThumbSvg('GRID HORIZON')
     }
-  };
+  ];
 
-  [
-    [weatherTokenInput, WEATHER_TOKEN_STORAGE_KEY],
-    [giphyTokenInput, GIPHY_TOKEN_STORAGE_KEY]
-  ].forEach(([inputEl, storageKey]) => {
-    if (!inputEl) return;
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) inputEl.value = saved;
-    } catch (e) { }
-    inputEl.addEventListener('input', syncTokenStatusBadge);
-    inputEl.addEventListener('keydown', (e) => e.stopPropagation());
-  });
-  syncTokenStatusBadge();
-
-  // Fallback procedural video stream if an external video host is unreachable offline
+  // Procedural demo / fallback video stream (100% local, zero credentials)
   window.__createFallbackApiVideoStream = (sample) => {
     try {
       const c = document.createElement('canvas');
@@ -4996,26 +5932,80 @@
       c.height = 360;
       if (typeof c.captureStream !== 'function') return null;
       const ctx = c.getContext('2d');
-      const theme = String((sample && sample.theme) || (sample && sample.title) || 'galaxy').toLowerCase();
+      const theme = String((sample && sample.theme) || (sample && sample.title) || 'neon_pulse').toLowerCase();
       let raf = 0;
-      let start = performance.now();
+      const start = performance.now();
 
       const draw = (now) => {
         raf = requestAnimationFrame(draw);
         const t = (now - start) * 0.001;
-        ctx.fillStyle = theme.includes('ocean') ? '#021526' : (theme.includes('neon') ? '#0c021f' : '#050614');
-        ctx.fillRect(0, 0, c.width, c.height);
 
-        for (let i = 0; i < 28; i++) {
-          const p = i / 28;
-          const x = c.width * 0.5 + Math.cos(t * (0.8 + p) + i * 0.6) * (70 + p * 210);
-          const y = c.height * 0.5 + Math.sin(t * (1.1 + p * 0.5) + i * 0.9) * (40 + p * 120);
-          const r = 10 + Math.sin(t * 2.5 + i) * 6 + p * 18;
-          const hue = theme.includes('ocean') ? 185 + i * 2 : (theme.includes('neon') ? 290 + i * 4 : 210 + i * 5);
-          ctx.fillStyle = `hsla(${hue % 360}, 95%, 62%, 0.48)`;
-          ctx.beginPath();
-          ctx.arc(x, y, Math.max(3, r), 0, Math.PI * 2);
-          ctx.fill();
+        if (theme.includes('grid')) {
+          ctx.fillStyle = '#070312';
+          ctx.fillRect(0, 0, c.width, c.height);
+          const horizon = c.height * 0.44;
+          const grad = ctx.createLinearGradient(0, 0, 0, horizon);
+          grad.addColorStop(0, '#13052b');
+          grad.addColorStop(1, '#f43f8e');
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, c.width, horizon);
+          ctx.strokeStyle = 'rgba(0, 229, 255, 0.72)';
+          ctx.lineWidth = 1.5;
+          for (let i = -8; i <= 8; i++) {
+            ctx.beginPath();
+            ctx.moveTo(c.width * 0.5 + i * 16, horizon);
+            ctx.lineTo(c.width * 0.5 + i * 95, c.height);
+            ctx.stroke();
+          }
+          for (let r = 0; r < 10; r++) {
+            const p = ((r / 10) + (t * 0.45)) % 1;
+            const y = horizon + p * p * (c.height - horizon);
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(c.width, y);
+            ctx.stroke();
+          }
+        } else if (theme.includes('ocean')) {
+          ctx.fillStyle = '#021526';
+          ctx.fillRect(0, 0, c.width, c.height);
+          for (let w = 0; w < 9; w++) {
+            ctx.beginPath();
+            const baseY = 55 + w * 32;
+            ctx.strokeStyle = `hsla(${180 + w * 6}, 95%, 60%, 0.55)`;
+            ctx.lineWidth = 3;
+            for (let x = 0; x <= c.width; x += 20) {
+              const y = baseY + Math.sin(x * 0.02 + t * 2.2 + w * 0.7) * 18;
+              if (x === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+          }
+        } else if (theme.includes('nebula')) {
+          ctx.fillStyle = '#040514';
+          ctx.fillRect(0, 0, c.width, c.height);
+          for (let i = 0; i < 32; i++) {
+            const p = i / 32;
+            const ang = t * (0.45 + p * 0.6) + i * 0.48;
+            const x = c.width * 0.5 + Math.cos(ang) * (40 + p * 230);
+            const y = c.height * 0.5 + Math.sin(ang * 1.25) * (28 + p * 130);
+            const r = 12 + Math.sin(t * 2 + i) * 6 + p * 20;
+            ctx.fillStyle = `hsla(${(220 + i * 6 + t * 18) % 360}, 92%, 62%, 0.42)`;
+            ctx.beginPath();
+            ctx.arc(x, y, Math.max(3, r), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          ctx.fillStyle = '#0c021f';
+          ctx.fillRect(0, 0, c.width, c.height);
+          for (let r = 0; r < 8; r++) {
+            const rad = ((r * 36 + t * 90) % 270) + 12;
+            const alpha = Math.max(0.08, 1 - rad / 285);
+            ctx.strokeStyle = r % 2 === 0 ? `rgba(0, 229, 255, ${alpha})` : `rgba(244, 63, 142, ${alpha})`;
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.arc(c.width * 0.5, c.height * 0.5, rad, 0, Math.PI * 2);
+            ctx.stroke();
+          }
         }
       };
       raf = requestAnimationFrame(draw);
@@ -5062,7 +6052,6 @@
     const weatherMain = String(data.weatherMain || (data.weather && data.weather[0] && data.weather[0].main) || '').toLowerCase();
     const explicitMode = String(data.mode || '').toLowerCase();
 
-    // Clasificación fiel y precisa de la condición meteorológica real de OpenWeather
     let mode = 'clear';
     if (explicitMode && ['thunderstorm', 'rain', 'clouds', 'fog', 'clear', 'storm', 'heat', 'snow'].includes(explicitMode)) {
       if (explicitMode === 'storm') mode = 'thunderstorm';
@@ -5099,11 +6088,9 @@
       }
     }
 
-    // Color preset: Cyberpunk o Infrared en día despejado
     const useInfrared = temp >= 26 && mode === 'clear' && isDay;
     applyColorPresetByName(useInfrared ? 'infrared' : 'cyberpunk', true);
 
-    // Modulación sutil de SPEED por viento sin ensuciar la geometría ni tocar displace/chroma/warp/feedback
     const windRatio = Math.max(0, Math.min(1, wind / 42));
     const nextSpeed = Number((0.24 + windRatio * 0.45).toFixed(2));
     knobs['speed']?.setValue(nextSpeed, true, 'weather_api');
@@ -5131,7 +6118,8 @@
     updateWeatherMiniBadge(data, mode, modeEffectLabel, icon, temp, wind);
 
     if (weatherStatusBadge) {
-      weatherStatusBadge.textContent = `${icon} ${data.city || 'Clima'}: ${temp}°C · ${data.condition || ''} · 💨 ${wind} km/h · ${data.tokenUsed ? `🔑 ${data.tokenUsed}` : 'Demo'}`;
+      const sourceLabelTxt = data.source || 'Preset local';
+      weatherStatusBadge.textContent = `${icon} ${data.city || 'Clima'}: ${temp}°C · ${data.condition || ''} · 💨 ${wind} km/h · ${sourceLabelTxt}`;
     }
   }
 
@@ -5139,9 +6127,9 @@
     btn.addEventListener('click', () => {
       const preset = btn.getAttribute('data-weather-preset');
       const presets = {
-        storm: { city: 'Tormenta', temp: 16, wind: 36, humidity: 92, condition: 'Lluvia y Tormenta Eléctrica', mode: 'thunderstorm', weatherMain: 'Thunderstorm' },
-        heat: { city: 'Cielo Despejado', temp: 28, wind: 14, humidity: 32, condition: 'Cielo Limpio y Soleado', mode: 'clear', weatherMain: 'Clear', isDay: true },
-        snow: { city: 'Niebla / Nublado', temp: 18, wind: 12, humidity: 82, condition: 'Neblina y Nubes Bajas', mode: 'fog', weatherMain: 'Fog' }
+        storm: { city: 'Tormenta', temp: 16, wind: 36, humidity: 92, condition: 'Lluvia y Tormenta Eléctrica', mode: 'thunderstorm', weatherMain: 'Thunderstorm', source: 'Preset local' },
+        heat: { city: 'Cielo Despejado', temp: 28, wind: 14, humidity: 32, condition: 'Cielo Limpio y Soleado', mode: 'clear', weatherMain: 'Clear', isDay: true, source: 'Preset local' },
+        snow: { city: 'Niebla / Nublado', temp: 18, wind: 12, humidity: 82, condition: 'Neblina y Nubes Bajas', mode: 'fog', weatherMain: 'Fog', source: 'Preset local' }
       };
       const payload = presets[preset];
       if (!payload) return;
@@ -5150,110 +6138,113 @@
     });
   });
 
-  async function fetchWeatherClientSideFallback(city, token) {
-    const maskedToken = token
-      ? (token.length > 8 ? `${token.slice(0, 4)}...${token.slice(-4)}` : token)
-      : 'cloud-live';
+  function mapWmoWeatherCode(code) {
+    const c = Number(code);
+    if (c === 0) return { condition: 'Cielo despejado', weatherMain: 'Clear', mode: 'clear' };
+    if ([1, 2, 3].includes(c)) return { condition: c === 1 ? 'Mayormente despejado' : 'Nublado', weatherMain: 'Clouds', mode: 'clouds' };
+    if ([45, 48].includes(c)) return { condition: 'Niebla atmosférica', weatherMain: 'Fog', mode: 'fog' };
+    if ([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82].includes(c)) return { condition: 'Lluvia en vivo', weatherMain: 'Rain', mode: 'rain' };
+    if ([71, 73, 75, 77, 85, 86].includes(c)) return { condition: 'Nieve / Frío polar', weatherMain: 'Snow', mode: 'snow' };
+    if ([95, 96, 99].includes(c)) return { condition: 'Tormenta eléctrica', weatherMain: 'Thunderstorm', mode: 'thunderstorm' };
+    return { condition: 'Nubosidad variable', weatherMain: 'Clouds', mode: 'clouds' };
+  }
 
-    if (token && token.length >= 8) {
-      try {
-        const owmUrl = `https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(city)}&appid=${encodeURIComponent(token)}&units=metric&lang=es`;
-        const owmRes = await fetch(owmUrl);
-        if (owmRes.ok) {
-          const owm = await owmRes.json();
-          if (owm && owm.main) {
-            return {
-              ok: true,
-              city: owm.name || city,
-              temp: Math.round(Number(owm.main.temp) * 10) / 10,
-              humidity: Number(owm.main.humidity) || 50,
-              wind: Math.round((Number(owm.wind && owm.wind.speed) || 0) * 3.6 * 10) / 10,
-              condition: (owm.weather && owm.weather[0] && owm.weather[0].description) || 'Despejado',
-              weatherMain: (owm.weather && owm.weather[0] && owm.weather[0].main) || '',
-              source: 'OpenWeatherMap API',
-              tokenUsed: maskedToken
-            };
-          }
-        }
-      } catch (_) { }
+  const OPEN_METEO_CITY_COORDS = {
+    puebla: { name: 'Puebla', latitude: 19.0414, longitude: -98.2063 },
+    cdmx: { name: 'Ciudad de México', latitude: 19.4326, longitude: -99.1332 },
+    mexico: { name: 'Ciudad de México', latitude: 19.4326, longitude: -99.1332 },
+    monterrey: { name: 'Monterrey', latitude: 25.6866, longitude: -100.3161 },
+    guadalajara: { name: 'Guadalajara', latitude: 20.6597, longitude: -103.3496 },
+    tokio: { name: 'Tokio', latitude: 35.6762, longitude: 139.6503 },
+    tokyo: { name: 'Tokyo', latitude: 35.6762, longitude: 139.6503 },
+    reykjavik: { name: 'Reykjavik', latitude: 64.1466, longitude: -21.9426 },
+    madrid: { name: 'Madrid', latitude: 40.4168, longitude: -3.7038 },
+    berlin: { name: 'Berlín', latitude: 52.52, longitude: 13.405 },
+    londres: { name: 'Londres', latitude: 51.5072, longitude: -0.1276 },
+    london: { name: 'London', latitude: 51.5072, longitude: -0.1276 }
+  };
+
+  async function fetchOpenMeteoWeather(city) {
+    const cleanCity = String(city || 'Puebla').trim();
+    const knownCoords = OPEN_METEO_CITY_COORDS[cleanCity.toLowerCase()];
+    let resolvedName = knownCoords ? knownCoords.name : cleanCity;
+    let latitude = knownCoords ? knownCoords.latitude : null;
+    let longitude = knownCoords ? knownCoords.longitude : null;
+
+    if (latitude === null || longitude === null) {
+      const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cleanCity)}&count=1&language=es&format=json`;
+      const geoRes = await fetchWithTimeout(geoUrl, {}, 7000);
+      if (!geoRes.ok) {
+        throw new Error(`HTTP ${geoRes.status} al buscar ciudad`);
+      }
+      const geoJson = await geoRes.json();
+      const firstHit = geoJson && Array.isArray(geoJson.results) ? geoJson.results[0] : null;
+      if (!firstHit) {
+        const notFoundErr = new Error(`No se encontró la ciudad "${cleanCity}".`);
+        notFoundErr.isCityNotFound = true;
+        throw notFoundErr;
+      }
+      resolvedName = firstHit.name || cleanCity;
+      latitude = firstHit.latitude;
+      longitude = firstHit.longitude;
     }
 
-    try {
-      const wttrRes = await fetch(`https://wttr.in/${encodeURIComponent(city)}?format=j1`);
-      if (wttrRes.ok) {
-        const wttr = await wttrRes.json();
-        const cur = wttr && wttr.current_condition && wttr.current_condition[0];
-        if (cur) {
-          const descEs = (cur.lang_es && cur.lang_es[0] && cur.lang_es[0].value) ||
-            (cur.weatherDesc && cur.weatherDesc[0] && cur.weatherDesc[0].value) ||
-            'Parcialmente nublado';
-          const curDesc = (cur.weatherDesc && cur.weatherDesc[0] && cur.weatherDesc[0].value) || '';
-          let wMain = 'Clouds';
-          if (/sunny|clear/i.test(curDesc) || /despej|sol/i.test(descEs)) wMain = 'Clear';
-          else if (/thunder|torment/i.test(curDesc) || /thunder|torment/i.test(descEs)) wMain = 'Thunderstorm';
-          else if (/rain|drizzle|shower/i.test(curDesc) || /lluv|chubasc/i.test(descEs)) wMain = 'Rain';
-          else if (/fog|mist|haze/i.test(curDesc) || /niebl|bruma/i.test(descEs)) wMain = 'Fog';
-          else if (/snow|blizzard/i.test(curDesc) || /niev/i.test(descEs)) wMain = 'Snow';
-          return {
-            ok: true,
-            city,
-            temp: Number(cur.temp_C) || 22,
-            humidity: Number(cur.humidity) || 48,
-            wind: Number(cur.windspeedKmph) || 12,
-            condition: descEs,
-            weatherMain: wMain,
-            source: 'wttr.in Cloud Telemetry',
-            tokenUsed: maskedToken
-          };
-        }
-      }
-    } catch (_) { }
-
-    const cityPresets = {
-      puebla: { temp: 24, wind: 14, humidity: 45, condition: 'Cielo despejado solar', weatherMain: 'Clear' },
-      cdmx: { temp: 21, wind: 11, humidity: 52, condition: 'Nubosidad dispersa', weatherMain: 'Clouds' },
-      monterrey: { temp: 31, wind: 22, humidity: 34, condition: 'Cálido despejado', weatherMain: 'Clear' },
-      tokio: { temp: 13, wind: 19, humidity: 76, condition: 'Lluvia ligera neón', weatherMain: 'Rain' },
-      reykjavik: { temp: 2, wind: 28, humidity: 84, condition: 'Frío polar y niebla', weatherMain: 'Fog' }
-    };
-    const preset = cityPresets[city.toLowerCase()] || { temp: 23, wind: 15, humidity: 50, condition: 'Brisa templada', weatherMain: 'Clear' };
+    const forecastUrl = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(latitude)}&longitude=${encodeURIComponent(longitude)}&current=temperature_2m,relative_humidity_2m,is_day,weather_code,wind_speed_10m&timezone=auto`;
+    const wxRes = await fetchWithTimeout(forecastUrl, {}, 7000);
+    if (!wxRes.ok) {
+      throw new Error(`HTTP ${wxRes.status} en Open-Meteo`);
+    }
+    const wxJson = await wxRes.json();
+    const cur = wxJson && wxJson.current;
+    if (!cur) {
+      throw new Error('Respuesta incompleta de Open-Meteo');
+    }
+    const mapped = mapWmoWeatherCode(cur.weather_code);
     return {
       ok: true,
-      city,
-      ...preset,
-      source: 'Cloud Weather Telemetry',
-      tokenUsed: maskedToken
+      city: resolvedName,
+      temp: Math.round(Number(cur.temperature_2m) * 10) / 10,
+      humidity: Math.round(Number(cur.relative_humidity_2m) || 50),
+      wind: Math.round(Number(cur.wind_speed_10m) * 10) / 10,
+      isDay: Boolean(Number(cur.is_day)),
+      condition: mapped.condition,
+      weatherMain: mapped.weatherMain,
+      mode: mapped.mode,
+      source: 'Open-Meteo'
     };
   }
 
   async function syncWeatherFromApi() {
     const city = (apiWeatherCityInput && apiWeatherCityInput.value.trim()) || 'Puebla';
-    const weatherTokenEl = document.getElementById('weatherTokenInput');
-    const token = (weatherTokenEl && weatherTokenEl.value.trim()) || '';
-    if (weatherStatusBadge) weatherStatusBadge.textContent = `⏳ Consultando clima de ${city}...`;
+    const defaultBtnHtml = btnSyncWeather ? btnSyncWeather.innerHTML : '☁️ Sincronizar';
+
+    if (btnSyncWeather) {
+      btnSyncWeather.disabled = true;
+      btnSyncWeather.classList.add('is-loading');
+      btnSyncWeather.innerHTML = '<span class="inline-spinner"></span> Clima...';
+    }
+    if (weatherStatusBadge) {
+      weatherStatusBadge.innerHTML = `<span class="inline-spinner"></span> Consultando Open-Meteo para ${city}...`;
+    }
 
     try {
-      let data = null;
-      if (hasLocalBackend) {
-        try {
-          const headers = token ? { Authorization: `Bearer ${token}` } : {};
-          const res = await fetch(`/api/weather?city=${encodeURIComponent(city)}&token=${encodeURIComponent(token)}`, { headers });
-          if (res.ok) {
-            const json = await res.json();
-            if (json && json.ok) data = json;
-          }
-        } catch (_) { }
-      }
-
-      if (!data) {
-        data = await fetchWeatherClientSideFallback(city, token);
-      }
-
+      const data = await fetchOpenMeteoWeather(city);
       applyWeatherVisualModulation(data);
-      showToast(`☁️ Clima "${data.city}" (${data.temp}°C, ${data.condition}) transformando visuales`, 'cyan');
+      showToast(`☁️ Clima "${data.city}" (${data.temp}°C, ${data.condition}) sincronizado con Open-Meteo`, 'cyan');
     } catch (err) {
-      if (weatherStatusBadge) weatherStatusBadge.textContent = `⚠️ Error consultando clima: ${err.message}`;
-      showToast(`Error API Clima: ${err.message}`, 'warn');
+      const friendlyMsg = (err && err.isCityNotFound)
+        ? `No se encontró "${city}". Prueba otra ciudad o usa los presets locales.`
+        : 'Sin conexión a la API de clima. Puedes usar los presets locales (Tormenta / Solar / Niebla) y seguir operando.';
+      if (weatherStatusBadge) {
+        weatherStatusBadge.textContent = `⚠️ ${friendlyMsg}`;
+      }
+      showToast(friendlyMsg, 'warn', 4200, { force: true });
+    } finally {
+      if (btnSyncWeather) {
+        btnSyncWeather.disabled = false;
+        btnSyncWeather.classList.remove('is-loading');
+        btnSyncWeather.innerHTML = defaultBtnHtml;
+      }
     }
   }
 
@@ -5276,6 +6267,7 @@
       kind: item.mediaType === 'image' ? 'custom_media' : 'api_video',
       mode: 'media',
       isApiVideo: item.mediaType !== 'image',
+      isBuiltinLoop: Boolean(item.isBuiltinLoop),
       sampleId: item.id,
       name: item.title,
       sourceName: item.title,
@@ -5289,34 +6281,38 @@
     window.__syncCueSourceSelectFromCurrent();
   }
 
-  function renderApiVideoResults(videos = []) {
+  function renderApiVideoResults(videos = [], opts = {}) {
     if (!apiVideoResultsGrid) return [];
-    apiVideoResultsGrid.innerHTML = '';
+    if (!opts.append) {
+      apiVideoResultsGrid.innerHTML = '';
+    }
     const items = [];
 
     videos.forEach((entry, idx) => {
       const vid = typeof entry === 'string'
         ? {
-          id: `giphy_${Date.now().toString(36)}_${idx}`,
-          title: `${((apiVideoQueryInput && apiVideoQueryInput.value.trim()) || 'GIPHY').toUpperCase()} Clip #${idx + 1}`,
+          id: `clip_${Date.now().toString(36)}_${idx}`,
+          title: `${((apiVideoQueryInput && apiVideoQueryInput.value.trim()) || 'CLIP').toUpperCase()} #${idx + 1}`,
           url: entry
         }
         : (entry || {});
       if (!vid.url) return;
 
       const isGifImage = Boolean(vid.mediaType === 'image' || /\.gif(\?.*)?$/i.test(String(vid.url || '')));
+      const titleText = vid.title || 'Loop Demo Visual';
       const item = {
         id: vid.id || `api_vid_${idx}`,
-        title: vid.title || 'GIPHY MP4 Clip',
-        fileName: vid.title || 'GIPHY MP4 Clip',
+        title: titleText,
+        fileName: titleText,
         mediaType: isGifImage ? 'image' : 'video',
         isApiVideo: !isGifImage,
+        isBuiltinLoop: Boolean(vid.isBuiltinLoop),
         isCustom: isGifImage,
         src: vid.url,
         file: vid.url,
         url: vid.url,
-        thumb: vid.thumb || 'media/thumbs/city.jpg',
-        theme: vid.theme || 'cyberpunk'
+        thumb: vid.thumb || makeFallbackVideoThumbSvg(titleText),
+        theme: vid.theme || 'neon_pulse'
       };
 
       const existingIdx = apiVideoCatalog.findIndex(v => v.id === item.id);
@@ -5345,17 +6341,17 @@
     return items;
   }
 
+  // Render local zero-credential demo loops immediately so Medios & Escena works 1-click offline
+  renderApiVideoResults(BUILTIN_DEMO_LOOPS);
+
   async function searchCloudVideosFromApi() {
     const query = (apiVideoQueryInput && apiVideoQueryInput.value.trim()) || 'cyberpunk';
-    const giphyTokenEl = document.getElementById('giphyTokenInput');
-    const token = (giphyTokenEl && giphyTokenEl.value.trim()) || '';
 
-    // Clear any previous error or status message in UI before processing/fetching
     if (apiVideoResultsGrid) {
       apiVideoResultsGrid.innerHTML = '';
     }
 
-    // Support pasting a direct .mp4 / .webm / .gif URL straight onto the WebGL canvas
+    // Support pasting a direct .mp4 / .webm / .mov / .gif URL straight onto the WebGL canvas
     if (/^https?:\/\/\S+/i.test(query) || /\.(mp4|webm|mov|gif)(\?.*)?$/i.test(query)) {
       const isGif = /\.gif(\?.*)?$/i.test(query);
       const directItem = {
@@ -5363,7 +6359,7 @@
         title: isGif ? '🎞️ GIF Directo URL' : '🎬 MP4 Directo URL',
         url: query,
         mediaType: isGif ? 'image' : 'video',
-        thumb: isGif ? query : 'media/thumbs/city.jpg',
+        thumb: isGif ? query : makeFallbackVideoThumbSvg('URL MP4'),
         theme: 'custom'
       };
       renderApiVideoResults([directItem]);
@@ -5376,117 +6372,80 @@
         src: directItem.url,
         file: directItem.url
       }, firstCard);
-      showToast(`🎬 URL directa cargada en el lienzo WebGL`, 'cyan');
+      showToast('🎬 URL directa cargada en el lienzo WebGL', 'cyan');
       return;
     }
 
+    const defaultBtnHtml = btnSearchApiVideos ? btnSearchApiVideos.innerHTML : '🔍 Buscar';
+    if (btnSearchApiVideos) {
+      btnSearchApiVideos.disabled = true;
+      btnSearchApiVideos.classList.add('is-loading');
+      btnSearchApiVideos.innerHTML = '<span class="inline-spinner"></span> ...';
+    }
     if (apiVideoResultsGrid) {
-      apiVideoResultsGrid.innerHTML = '<div style="font-size:8.5px;color:#94a3b8;">⏳ Buscando clips MP4 en GIPHY...</div>';
+      apiVideoResultsGrid.innerHTML = '<div class="api-loading-state"><span class="inline-spinner"></span> Buscando clips públicos libres...</div>';
     }
 
     try {
-      let result = null;
-      if (hasLocalBackend) {
-        try {
-          const res = await fetch(`/api/videos?q=${encodeURIComponent(query)}`, {
-            headers: { 'Authorization': `Bearer ${token}` }
-          });
-          if (res.ok) {
-            result = await res.json();
-          }
-        } catch (_) { }
+      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query + ' filetype:video')}&gsrnamespace=6&gsrlimit=6&prop=videoinfo&viprop=url|derivatives|thumburl&viurlwidth=320&format=json&origin=*`;
+      const wRes = await fetchWithTimeout(wikiUrl, {}, 7500);
+      if (!wRes.ok) {
+        throw new Error(`HTTP ${wRes.status}`);
       }
+      const wData = await wRes.json();
+      const pages = Object.values((wData && wData.query && wData.query.pages) || {});
+      const wikiVideos = pages.map((p, idx) => {
+        const vi = p.videoinfo && p.videoinfo[0];
+        if (!vi) return null;
+        const derivs = Array.isArray(vi.derivatives) ? vi.derivatives : [];
+        const bestDeriv = derivs.find(d => /\.mp4|\.mov/i.test(String(d.src || ''))) || derivs[0];
+        const playUrl = (bestDeriv && bestDeriv.src) || vi.url || '';
+        if (!playUrl) return null;
+        const cleanTitle = String(p.title || `Clip ${idx + 1}`).replace(/^File:/i, '').replace(/\.[^.]+$/, '').slice(0, 34);
+        return {
+          id: `wiki_${p.pageid || idx}`,
+          title: `🎬 ${cleanTitle}`,
+          url: playUrl,
+          thumb: vi.thumburl || makeFallbackVideoThumbSvg(cleanTitle),
+          theme: query.toLowerCase()
+        };
+      }).filter(Boolean);
 
-      // Cloud / GitHub Pages direct browser fallback when local /api/videos is not running
-      if (!result || !result.videos || result.videos.length === 0) {
-        const giphyKey = token || 'dc6zaTOxFJmzC';
-        try {
-          const gRes = await fetch(`https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(giphyKey)}&q=${encodeURIComponent(query)}&limit=8&lang=es`);
-          if (gRes.ok) {
-            const gData = await gRes.json();
-            if (gData && Array.isArray(gData.data)) {
-              const mp4s = gData.data.map(item => item.images?.original?.mp4 || item.images?.original_mp4?.mp4 || null).filter(Boolean);
-              if (mp4s.length > 0) {
-                result = { videos: mp4s, source: 'GIPHY Cloud API' };
-              }
-            }
-          }
-        } catch (_) { }
-      }
-
-      if (!result || !result.videos || result.videos.length === 0) {
-        try {
-          const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query + ' filetype:video')}&gsrnamespace=6&gsrlimit=6&prop=videoinfo&viprop=url|derivatives|thumburl&viurlwidth=320&format=json&origin=*`;
-          const wRes = await fetch(wikiUrl);
-          if (wRes.ok) {
-            const wData = await wRes.json();
-            const pages = Object.values((wData && wData.query && wData.query.pages) || {});
-            const wikiVideos = pages.map((p, idx) => {
-              const vi = p.videoinfo && p.videoinfo[0];
-              if (!vi) return null;
-              const derivs = Array.isArray(vi.derivatives) ? vi.derivatives : [];
-              const bestDeriv = derivs.find(d => /\.mp4|\.mov/i.test(String(d.src || ''))) || derivs[0];
-              const playUrl = (bestDeriv && bestDeriv.src) || vi.url || '';
-              if (!playUrl) return null;
-              const cleanTitle = String(p.title || `Clip ${idx + 1}`).replace(/^File:/i, '').replace(/\.[^.]+$/, '').slice(0, 34);
-              return {
-                id: `wiki_${p.pageid || idx}`,
-                title: `🎬 ${cleanTitle}`,
-                url: playUrl,
-                thumb: vi.thumburl || 'media/thumbs/city.jpg',
-                theme: query.toLowerCase()
-              };
-            }).filter(Boolean);
-            if (wikiVideos.length > 0) {
-              result = { videos: wikiVideos, source: 'Wikimedia Cloud Video API' };
-            }
-          }
-        } catch (_) { }
-      }
-
-      if (!result || !result.videos || result.videos.length === 0) {
-        throw new Error("No se encontraron resultados MP4 en alta calidad.");
-      }
-
-      const videoUrl = result.videos[0];
-      const rendered = renderApiVideoResults(result.videos);
-
-      if (videoUrl) {
-        if (rendered.length > 0) {
-          activateApiVideoItem(rendered[0].item, rendered[0].card);
-        } else {
-          const resolvedUrl = typeof videoUrl === 'string' ? videoUrl : videoUrl.url;
-          stopCurrentVideo();
-          const videoEl = document.createElement('video');
-          videoEl.crossOrigin = 'anonymous';
-          videoEl.autoplay = true;
-          videoEl.loop = true;
-          videoEl.muted = true;
-          videoEl.defaultMuted = true;
-          videoEl.volume = 0;
-          videoEl.playsInline = true;
-          videoEl.src = resolvedUrl;
-          videoEl.onloadeddata = () => {
-            videoEl.muted = true;
-            videoEl.play().catch(() => { });
-            currentVideoElement = videoEl;
-            if (visualEngine) visualEngine.setMedia(videoEl, 'video');
-            resetMediaFraming();
-          };
+      if (wikiVideos.length === 0) {
+        if (apiVideoResultsGrid) {
+          apiVideoResultsGrid.innerHTML = '';
+          const noteDiv = document.createElement('div');
+          noteDiv.className = 'api-feedback-note api-feedback-note--warn';
+          noteDiv.textContent = `Sin clips públicos para "${query}". Usa los loops demo locales o sube tus archivos.`;
+          apiVideoResultsGrid.appendChild(noteDiv);
+          renderApiVideoResults(BUILTIN_DEMO_LOOPS, { append: true });
         }
+        showToast('No se encontraron clips públicos para ese tema. Usa los loops locales o carga tus archivos.', 'warn', 4000, { force: true });
+        return;
       }
 
-      showToast(`🎬 ${result.videos.length} clips MP4 cargados${result.source ? ` (${result.source})` : ''}`, 'cyan');
+      const rendered = renderApiVideoResults(wikiVideos);
+      if (rendered.length > 0) {
+        activateApiVideoItem(rendered[0].item, rendered[0].card);
+      }
+      showToast(`🎬 ${wikiVideos.length} clips públicos cargados (Wikimedia Commons)`, 'cyan');
     } catch (err) {
+      const offlineMsg = 'Sin conexión a la API de medios. Puedes seguir usando los loops locales y archivos en VORTEX.';
       if (apiVideoResultsGrid) {
         apiVideoResultsGrid.innerHTML = '';
         const errDiv = document.createElement('div');
-        errDiv.style.fontSize = '8.5px';
-        errDiv.style.color = '#f87171';
-        errDiv.textContent = `⚠️ ${err.message}`;
+        errDiv.className = 'api-feedback-note api-feedback-note--warn';
+        errDiv.textContent = `⚠️ ${offlineMsg}`;
         apiVideoResultsGrid.appendChild(errDiv);
+        renderApiVideoResults(BUILTIN_DEMO_LOOPS, { append: true });
       }
-      showToast(err.message, 'warn');
+      showToast(offlineMsg, 'warn', 4200, { force: true });
+    } finally {
+      if (btnSearchApiVideos) {
+        btnSearchApiVideos.disabled = false;
+        btnSearchApiVideos.classList.remove('is-loading');
+        btnSearchApiVideos.innerHTML = defaultBtnHtml;
+      }
     }
   }
 
@@ -5586,7 +6545,7 @@
   }
   applyLeftDockState();
 
-  // 3. MIDI Config Popover (Universal Absolute + Relative Infinite Encoders)
+  // 3. MIDI Config Popover (Universal Encoders + DAW / Ableton Notes, Clock & Bio Isolation)
   const midiPopover = document.getElementById('midiPopover');
   const btnCloseMidiPopover = document.getElementById('btnCloseMidiPopover');
   const btnMidiRescan = document.getElementById('btnMidiRescan');
@@ -5597,6 +6556,35 @@
   const midiSensitivitySlider = document.getElementById('midiSensitivitySlider');
   const midiSensitivityVal = document.getElementById('midiSensitivityVal');
   const chkMidiAcceleration = document.getElementById('chkMidiAcceleration');
+  const selectMidiDawPort = document.getElementById('selectMidiDawPort');
+  const selectMidiDawChannel = document.getElementById('selectMidiDawChannel');
+  const selectMidiBioPort = document.getElementById('selectMidiBioPort');
+  const selectMidiBioChannel = document.getElementById('selectMidiBioChannel');
+  const btnLoadAbletonMap = document.getElementById('btnLoadAbletonMap');
+  const btnClearMidiNotes = document.getElementById('btnClearMidiNotes');
+  const selectMidiPitchTarget = document.getElementById('selectMidiPitchTarget');
+  const chkMidiVelImpact = document.getElementById('chkMidiVelImpact');
+  const chkMidiClockSync = document.getElementById('chkMidiClockSync');
+  const btnClearAllMidiMappings = document.getElementById('btnClearAllMidiMappings');
+  const chkMuteToasts = document.getElementById('chkMuteToasts');
+  const midiActiveMappingsList = document.getElementById('midiActiveMappingsList');
+
+  // Populate MIDI channel selectors (Omni + CH 1..16)
+  [selectMidiDawChannel, selectMidiBioChannel].forEach((sel) => {
+    if (!sel) return;
+    sel.innerHTML = '';
+    const optOmni = document.createElement('option');
+    optOmni.value = '0';
+    optOmni.textContent = 'Omni';
+    sel.appendChild(optOmni);
+    for (let ch = 1; ch <= 16; ch++) {
+      const opt = document.createElement('option');
+      opt.value = String(ch);
+      opt.textContent = `CH ${ch}`;
+      sel.appendChild(opt);
+    }
+  });
+  populateMidiPortSelectors((midiBridge && midiBridge.connectedDevices) || []);
 
   // 4. Cue & Show Editor Popover
   const cueEditorPopover = document.getElementById('cueEditorPopover');
@@ -5674,6 +6662,37 @@
     if (chkMidiAcceleration) {
       chkMidiAcceleration.checked = Boolean(cfg.acceleration);
     }
+    if (selectMidiDawPort) {
+      populateMidiPortSelectors((midiBridge && midiBridge.connectedDevices) || []);
+      selectMidiDawPort.value = cfg.dawPort || 'all';
+    }
+    if (selectMidiDawChannel) {
+      selectMidiDawChannel.value = String(cfg.dawChannel || 0);
+    }
+    if (selectMidiBioPort) {
+      selectMidiBioPort.value = cfg.bioPort || 'all';
+    }
+    if (selectMidiBioChannel) {
+      selectMidiBioChannel.value = String(cfg.bioChannel || 0);
+    }
+    document.querySelectorAll('[data-note-mode]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-note-mode') === (cfg.noteLearnMode || 'auto'));
+    });
+    if (selectMidiPitchTarget) {
+      selectMidiPitchTarget.value = cfg.pitchTarget || 'off';
+      prevPitchTargetSetting = selectMidiPitchTarget.value;
+    }
+    if (chkMidiVelImpact) {
+      chkMidiVelImpact.checked = Boolean(cfg.velImpactEnabled);
+    }
+    if (chkMidiClockSync) {
+      chkMidiClockSync.checked = Boolean(cfg.clockSyncEnabled);
+    }
+    if (chkMuteToasts) {
+      chkMuteToasts.checked = Boolean(toastsMuted);
+    }
+    updateClockPopoverStatus(extClockActive && Boolean(cfg.clockSyncEnabled), extClockBpm);
+    renderActiveMidiMappingsList();
   }
 
   if (midiStatusGroup) {
@@ -5694,11 +6713,17 @@
 
   if (btnMidiRescan) {
     btnMidiRescan.addEventListener('click', async () => {
-      const ok = await midiBridge.initWebMidi();
+      if (!midiBridge.midiSupported) {
+        showToast('MIDI no disponible en este navegador — usa Chrome/Edge', 'warn', 3500, { force: true });
+        return;
+      }
+      const ok = await midiBridge.initWebMidi(true);
       if (ok && midiBridge.isMidiConnected) {
-        showToast(`🎹 ${midiBridge.connectedDevices.join(', ')} conectado`, 'cyan');
+        showToast(`🎹 ${midiBridge.connectedDevices.join(', ')} conectado`, 'cyan', 1800);
+      } else if (!ok) {
+        showToast('Permiso Web MIDI pendiente o bloqueado en el navegador.', 'warn', 3200, { force: true });
       } else {
-        showToast('🔌 Sin controlador MIDI USB detectado', 'warn');
+        showToast('🔌 Sin controlador MIDI USB detectado', 'warn', 1800);
       }
     });
   }
@@ -5713,7 +6738,41 @@
   if (btnResetMidiMappings) {
     btnResetMidiMappings.addEventListener('click', () => {
       midiBridge.resetDefaultMappings();
-      showToast('↺ Mapeos MIDI CC restaurados por defecto (CC 1–14)', 'cyan');
+      refreshKnobUnbindBadges();
+      renderActiveMidiMappingsList();
+      showToast('↺ Mapeos MIDI CC restaurados por defecto (CC 1–14)', 'cyan', 1800);
+    });
+  }
+
+  if (btnClearAllMidiMappings) {
+    btnClearAllMidiMappings.addEventListener('click', () => {
+      releaseAllGateFx('clear_all');
+      midiBridge.clearAllMappings();
+      clearMidiNoteMappings(true);
+      refreshKnobUnbindBadges();
+      renderActiveMidiMappingsList();
+      showToast('🗑️ Todos los mapeos MIDI eliminados (Notas y CCs)', 'cyan', 1800, { force: true });
+    });
+  }
+
+  if (midiActiveMappingsList) {
+    midiActiveMappingsList.addEventListener('click', (e) => {
+      const rmBtn = e.target && e.target.closest ? e.target.closest('.midi-mapping-remove-btn') : null;
+      if (!rmBtn) return;
+      e.stopPropagation();
+      const kind = rmBtn.getAttribute('data-unbind-type');
+      if (kind === 'note') {
+        unbindMidiNote(rmBtn.getAttribute('data-unbind-note'));
+      } else if (kind === 'cc') {
+        unbindMidiCC(rmBtn.getAttribute('data-unbind-target'));
+      }
+    });
+  }
+
+  if (chkMuteToasts) {
+    chkMuteToasts.checked = toastsMuted;
+    chkMuteToasts.addEventListener('change', () => {
+      setToastsMuted(chkMuteToasts.checked);
     });
   }
 
@@ -5747,6 +6806,79 @@
       midiBridge.updateSettings({ acceleration: chkMidiAcceleration.checked });
     });
   }
+
+  if (selectMidiDawPort) {
+    selectMidiDawPort.addEventListener('change', () => {
+      midiBridge.updateSettings({ dawPort: selectMidiDawPort.value || 'all' });
+    });
+  }
+  if (selectMidiDawChannel) {
+    selectMidiDawChannel.addEventListener('change', () => {
+      midiBridge.updateSettings({ dawChannel: parseInt(selectMidiDawChannel.value, 10) || 0 });
+    });
+  }
+  if (selectMidiBioPort) {
+    selectMidiBioPort.addEventListener('change', () => {
+      midiBridge.updateSettings({ bioPort: selectMidiBioPort.value || 'all' });
+    });
+  }
+  if (selectMidiBioChannel) {
+    selectMidiBioChannel.addEventListener('change', () => {
+      midiBridge.updateSettings({ bioChannel: parseInt(selectMidiBioChannel.value, 10) || 0 });
+    });
+  }
+
+  document.querySelectorAll('[data-note-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const noteLearnMode = btn.getAttribute('data-note-mode') || 'auto';
+      midiBridge.updateSettings({ noteLearnMode });
+      syncMidiSettingsControls();
+    });
+  });
+
+  if (btnLoadAbletonMap) {
+    btnLoadAbletonMap.addEventListener('click', applyAbletonNotePreset);
+  }
+  if (btnClearMidiNotes) {
+    btnClearMidiNotes.addEventListener('click', () => clearMidiNoteMappings(false));
+  }
+
+  if (selectMidiPitchTarget) {
+    selectMidiPitchTarget.addEventListener('change', () => {
+      const prev = prevPitchTargetSetting;
+      const next = selectMidiPitchTarget.value || 'off';
+      if (prev && prev !== 'off' && prev !== next && visualEngine && knobs[prev]) {
+        visualEngine.setParam(prev, knobs[prev].getNormalized());
+      }
+      prevPitchTargetSetting = next;
+      midiBridge.updateSettings({ pitchTarget: next });
+      if (next === 'off') {
+        midiPitchHasSignal = false;
+      }
+    });
+  }
+
+  if (chkMidiVelImpact) {
+    chkMidiVelImpact.addEventListener('change', () => {
+      midiBridge.updateSettings({ velImpactEnabled: chkMidiVelImpact.checked });
+      if (!chkMidiVelImpact.checked) {
+        midiVelEnv = 0;
+        midiVelEnvTarget = 0;
+      }
+    });
+  }
+
+  if (chkMidiClockSync) {
+    chkMidiClockSync.addEventListener('change', () => {
+      midiBridge.updateSettings({ clockSyncEnabled: chkMidiClockSync.checked });
+      if (!chkMidiClockSync.checked) {
+        extClockActive = false;
+        lastSyncedBpmKnobInt = -1;
+        if (bpmExtClkBadge) bpmExtClkBadge.hidden = true;
+        updateClockPopoverStatus(false, null);
+      }
+    });
+  }
   syncMidiSettingsControls();
 
   if (btnToggleCueEditor) {
@@ -5775,6 +6907,30 @@
     if (e.key === 'Escape') {
       if (midiPopover && !midiPopover.hidden) setMidiPopoverOpen(false);
       if (cueEditorPopover && !cueEditorPopover.hidden) setCuePopoverOpen(false);
+      if (midiBridge && midiBridge.isMidiLearnActive) {
+        handleGlobalMidiLearnToggle();
+      }
+      return;
+    }
+
+    if ((e.key === 'Delete' || e.key === 'Backspace') && midiBridge && midiBridge.isMidiLearnActive) {
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (waitingMidiLearnButtonId) {
+        e.preventDefault();
+        unbindMidiNotesForButton(waitingMidiLearnButtonId);
+        clearWaitingMidiLearnButton();
+      } else if (midiBridge.armedKnob) {
+        e.preventDefault();
+        const kId = midiBridge.armedKnob.id;
+        midiBridge.disarmAllTargets();
+        unbindMidiCC(kId);
+      } else if (midiBridge.armedParam) {
+        e.preventDefault();
+        const pId = midiBridge.armedParam.id;
+        midiBridge.disarmAllTargets();
+        unbindMidiCC(pId);
+      }
     }
   });
 

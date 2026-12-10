@@ -5,16 +5,24 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>VORTEX // Modular Audiovisual Synthesizer & TD Live Deck</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2305060b'/%3E%3Ccircle cx='32' cy='32' r='20' fill='none' stroke='%2300e5ff' stroke-width='4' stroke-dasharray='88 26'/%3E%3Ccircle cx='32' cy='32' r='10' fill='none' stroke='%23f43f8e' stroke-width='3.5' stroke-dasharray='42 16'/%3E%3Ccircle cx='32' cy='32' r='3.5' fill='%23ffffff'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261207_vortex_final">
+  <link rel="stylesheet" href="style.css?v=20261210_vortex_prod_audit_v9">
 </head>
 
 <body>
+  <!-- Initial WebGL/Three.js Boot Loading Overlay -->
+  <div id="bootLoaderOverlay" class="boot-loader-overlay" role="status" aria-live="polite" aria-label="Inicializando motor audiovisual VORTEX">
+    <div class="boot-loader-card">
+      <div class="boot-loader-spinner" aria-hidden="true"></div>
+      <div class="boot-loader-title">Inicializando motor audiovisual VORTEX...</div>
+      <div class="boot-loader-sub" id="bootLoaderSub">Compilando shaders WebGL y mundos 3D</div>
+    </div>
+  </div>
   <!-- Fullscreen real-time canvas (WebGL TOP-chain & Three.js) -->
   <canvas id="glCanvas" aria-label="Visual generativo en tiempo real"></canvas>
   <canvas id="kineticTextOverlayCanvas" class="kinetic-text-overlay-canvas" aria-hidden="true"></canvas>
@@ -184,12 +192,45 @@
         <!-- Dispositivos detectados -->
         <div class="popover-section">
           <div class="popover-row-between">
-            <span class="popover-label">Controladores USB</span>
+            <span class="popover-label">Controladores USB / Virtuales</span>
             <button type="button" id="btnMidiRescan" class="sub-btn sub-btn--compact"
-              data-tip-title="Re-escanear USB MIDI"
-              data-tip="Vuelve a buscar controladores MIDI conectados al navegador.">🔄 Re-escanear</button>
+              data-tip-title="Re-escanear MIDI"
+              data-tip="Vuelve a buscar controladores USB y buses virtuales (IAC / loopMIDI) conectados al navegador.">🔄 Re-escanear</button>
           </div>
           <div id="midiPopoverDevices" class="midi-devices-box">Sin dispositivos detectados</div>
+        </div>
+
+        <!-- Ruteo aislado: Puerto y Canal DAW vs. Bio-Input -->
+        <div class="popover-section">
+          <span class="popover-label" data-tip-title="Aislamiento DAW vs. Bio-Input"
+            data-tip="Asigna puertos y canales MIDI independientes para Ableton/DAW y el biosonificador (CC 80 / notas), evitando que se pisen al tocar juntos.">Puerto y Canal (DAW vs. Bio)</span>
+          <div class="midi-route-grid">
+            <span class="midi-route-tag midi-route-tag--daw" data-tip-title="Entrada DAW / Ableton"
+              data-tip="Filtra los mensajes de perillas, notas FX, modulación melódica y reloj MIDI para tu sesión DAW.">DAW</span>
+            <select id="selectMidiDawPort" class="hud-select popover-select" aria-label="Puerto MIDI para DAW"
+              data-tip-title="Puerto MIDI del DAW"
+              data-tip="Elige Todos o un bus específico (ej. Driver IAC Bus 1) para recibir Ableton Live.">
+              <option value="all" selected>Todos los puertos</option>
+            </select>
+            <select id="selectMidiDawChannel" class="hud-select popover-select" aria-label="Canal MIDI para DAW"
+              data-tip-title="Canal MIDI del DAW"
+              data-tip="Omni recibe canales 1–16; fija un canal (ej. CH 1) para aislarlo de Bio-Input.">
+              <option value="0" selected>Omni</option>
+            </select>
+
+            <span class="midi-route-tag midi-route-tag--bio" data-tip-title="Entrada Bio-Input"
+              data-tip="Filtra el puerto y canal del biosonificador (CC 80 o notas orgánicas) para modular el mundo 3D sin activar FX del DAW.">BIO</span>
+            <select id="selectMidiBioPort" class="hud-select popover-select" aria-label="Puerto MIDI para Bio-Input"
+              data-tip-title="Puerto MIDI de Bio-Input"
+              data-tip="Selecciona el puerto exclusivo de tu sensor orgánico o controlador Bio-Input.">
+              <option value="all" selected>Todos los puertos</option>
+            </select>
+            <select id="selectMidiBioChannel" class="hud-select popover-select" aria-label="Canal MIDI para Bio-Input"
+              data-tip-title="Canal MIDI de Bio-Input"
+              data-tip="Asigna un canal dedicado (ej. CH 2) para usar Bio-Input y Ableton Live al mismo tiempo.">
+              <option value="0" selected>Omni</option>
+            </select>
+          </div>
         </div>
 
         <!-- Modo de entrada: Auto / Absoluto / Relativo -->
@@ -210,51 +251,155 @@
           </div>
         </div>
 
-        <!-- Sub-formato para encoders relativos -->
-        <div class="popover-section" id="midiRelFormatRow">
-          <label for="selectMidiRelFormat" class="popover-label" data-tip-title="Formato de Encoder Relativo"
-            data-tip="Selecciona el estándar de tu controlador si Auto no coincide: Offset Binary (64), Complemento a 2 (1/127) o Sign-Bit.">Formato
-            infinito</label>
-          <select id="selectMidiRelFormat" class="hud-select popover-select">
-            <option value="auto" selected>Auto-detectar (3 formatos)</option>
-            <option value="offset_binary">Offset Binary (centrado en 64)</option>
-            <option value="twos_comp">Complemento a 2 (1..63 / 127..65)</option>
-            <option value="sign_bit">Sign-Bit (1..63 / 65..127)</option>
-          </select>
-        </div>
+        <!-- Sub-formato y sensibilidad para encoders relativos -->
+        <details class="midi-subdetails">
+          <summary class="midi-subdetails-summary" data-tip-title="Ajustes de Encoders Relativos"
+            data-tip="Configura el formato infinito, sensibilidad y aceleración progresiva de tus perillas MIDI.">
+            <span>⚙️ Encoders infinitos y sensibilidad</span>
+            <span class="subaccordion-caret">▾</span>
+          </summary>
+          <div class="midi-subdetails-body">
+            <div class="popover-section" id="midiRelFormatRow">
+              <label for="selectMidiRelFormat" class="popover-label" data-tip-title="Formato de Encoder Relativo"
+                data-tip="Selecciona el estándar de tu controlador si Auto no coincide: Offset Binary (64), Complemento a 2 (1/127) o Sign-Bit.">Formato
+                infinito</label>
+              <select id="selectMidiRelFormat" class="hud-select popover-select">
+                <option value="auto" selected>Auto-detectar (3 formatos)</option>
+                <option value="offset_binary">Offset Binary (centrado en 64)</option>
+                <option value="twos_comp">Complemento a 2 (1..63 / 127..65)</option>
+                <option value="sign_bit">Sign-Bit (1..63 / 65..127)</option>
+              </select>
+            </div>
 
-        <!-- Sensibilidad y Aceleración -->
+            <div class="popover-section">
+              <div class="popover-row-between">
+                <label for="midiSensitivitySlider" class="popover-label" data-tip-title="Sensibilidad de Encoders"
+                  data-tip="Ajusta cuánto avanza el parámetro por cada paso de giro en encoders infinitos.">Sensibilidad</label>
+                <span id="midiSensitivityVal" class="popover-mono-val">1.0x</span>
+              </div>
+              <input type="range" id="midiSensitivitySlider" class="hud-range" min="0.4" max="3.0" step="0.1" value="1.0" />
+              <label class="popover-check-row" data-tip-title="Aceleración Progresiva"
+                data-tip="Girar despacio ofrece ajuste fino; girar rápido recorre del 0% al 100% en menos de una vuelta.">
+                <input type="checkbox" id="chkMidiAcceleration" checked />
+                <span>Aceleración progresiva (lento = fino, rápido = veloz)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="popover-divider"></div>
+
+        <!-- Notas DAW / Ableton + Modo Gate / Trigger + MIDI Clock -->
         <div class="popover-section">
           <div class="popover-row-between">
-            <label for="midiSensitivitySlider" class="popover-label" data-tip-title="Sensibilidad de Encoders"
-              data-tip="Ajusta cuánto avanza el parámetro por cada paso de giro en encoders infinitos.">Sensibilidad</label>
-            <span id="midiSensitivityVal" class="popover-mono-val">1.0x</span>
+            <span class="popover-label" data-tip-title="Modo de Notas en MIDI Learn"
+              data-tip="Define cómo responde el siguiente botón que asignes por nota MIDI: Auto, Gate (mientras mantienes) o Trigger (por golpe y Velocity).">Notas FX · Modo Learn</span>
           </div>
-          <input type="range" id="midiSensitivitySlider" class="hud-range" min="0.4" max="3.0" step="0.1" value="1.0" />
-          <label class="popover-check-row" data-tip-title="Aceleración Progresiva"
-            data-tip="Girar despacio ofrece ajuste fino; girar rápido recorre del 0% al 100% en menos de una vuelta.">
-            <input type="checkbox" id="chkMidiAcceleration" checked />
-            <span>Aceleración progresiva (lento = fino, rápido = veloz)</span>
-          </label>
+          <div class="mode-switch mode-switch--full" id="midiNoteModeSwitch" role="group" aria-label="Modo de disparo de notas MIDI">
+            <button type="button" class="mode-btn active" data-note-mode="auto"
+              data-tip-title="Modo Automático"
+              data-tip="Usa Gate en Glitch, Freeze, Invert y CRT; y Trigger sensible a Velocity en Flash, Pulso y CUEs.">Auto</button>
+            <button type="button" class="mode-btn" data-note-mode="gate"
+              data-tip-title="Gate (Hold)"
+              data-tip="El efecto permanece activo entre Note On y Note Off; se apaga limpio al soltar la nota o pausar Ableton.">Gate (Hold)</button>
+            <button type="button" class="mode-btn" data-note-mode="trigger"
+              data-tip-title="Trigger / Velocity"
+              data-tip="Cada Note On dispara el efecto o CUE con intensidad proporcional a la Velocity.">Trigger / Vel</button>
+          </div>
+
+          <div class="popover-actions-row">
+            <button type="button" id="btnLoadAbletonMap" class="sub-btn sub-btn--accent"
+              data-tip-title="Preset Mapa Ableton / DAW (C3 = 60)"
+              data-tip="Asigna con 1 clic: C1–G1 (36–43) → CUE 1–8; C2–G2 (48–55) → Flash, Glitch (Gate), Invert (Gate), Freeze (Gate), CRT (Gate), Pulso, Bioma y Auto-Cám.">🎛️ Mapa Ableton</button>
+            <button type="button" id="btnClearMidiNotes" class="sub-btn"
+              data-tip-title="Limpiar Notas Mapeadas"
+              data-tip="Borra las asignaciones de notas MIDI en botones y CUEs sin afectar tus perillas CC.">✕ Notas</button>
+          </div>
+
+          <details class="midi-ableton-legend">
+            <summary class="midi-ableton-legend-summary" data-tip-title="Referencia rápida Ableton Live"
+              data-tip="Nomenclatura estándar de Ableton (C3 = 60). Úsala para dibujar clips MIDI en Piano Roll o Drum Rack.">📋 Chuleta Mapa Ableton (C3 = 60)</summary>
+            <div class="midi-ableton-legend-body">
+              <div><code>C1–G1 (36–43)</code> → CUE 1 a CUE 8 (Trigger)</div>
+              <div><code>C2 (48)</code> → Flash (Vel) · <code>C#2 (49)</code> → Glitch (Gate)</div>
+              <div><code>D2 (50)</code> → Invert (Gate) · <code>D#2 (51)</code> → Freeze (Gate)</div>
+              <div><code>E2 (52)</code> → CRT (Gate) · <code>F2 (53)</code> → Pulso (Trigger)</div>
+              <div><code>F#2 (54)</code> → Bioma (Sig.) · <code>G2 (55)</code> → Auto-Cám (Toggle)</div>
+            </div>
+          </details>
         </div>
 
-        <!-- Telemetría en vivo -->
-        <div class="midi-monitor-box" id="midiMonitorReadout" data-tip-title="Monitor MIDI en Vivo"
-          data-tip="Muestra el último CC recibido, su valor crudo (0-127), el formato detectado y el control asignado.">
-          Esperando señal MIDI CC...
+        <!-- Modulación Melódica (Pitch + Velocity) -->
+        <div class="popover-section">
+          <div class="popover-row-between">
+            <label for="selectMidiPitchTarget" class="popover-label" data-tip-title="Modulación por Pitch (C1–C5)"
+              data-tip="Mapea la altura de las notas entrantes (MIDI 36–84) con suavizado al parámetro elegido, respetando siempre tu control manual.">Pitch (C1–C5) →</label>
+            <select id="selectMidiPitchTarget" class="hud-select popover-select midi-pitch-select"
+              data-tip-title="Destino de Pitch Melódico"
+              data-tip="Selecciona qué parámetro visual sigue la melodía MIDI o déjalo en Off.">
+              <option value="off" selected>Off (Desactivado)</option>
+              <option value="hue">Hue (Tono de color)</option>
+              <option value="frequency">Freq (Densidad)</option>
+              <option value="detail">Detail (Detalle)</option>
+              <option value="displace">Displace (Deformación)</option>
+              <option value="warpScale">Warp (Escala)</option>
+              <option value="chroma">Chroma (Aberración)</option>
+            </select>
+          </div>
+          <label class="popover-check-row" data-tip-title="Envolvente de Impacto por Velocity"
+            data-tip="Cada Note On inyecta un pulso rápido proporcional a la Velocity hacia beatPulse y el brillo/zoom visual incluso sin audio.">
+            <input type="checkbox" id="chkMidiVelImpact" />
+            <span>Velocity → Envolvente de impacto visual</span>
+          </label>
+          <div class="popover-row-between">
+            <label class="popover-check-row" data-tip-title="Sincronizar MIDI Clock (24 PPQN)"
+              data-tip="Sincroniza el BPM y Start/Continue/Stop del secuenciador con Ableton Live. Si deja de recibir reloj >2 s vuelve al BPM interno.">
+              <input type="checkbox" id="chkMidiClockSync" />
+              <span>Sync MIDI Clock (0xF8 / Start / Stop)</span>
+            </label>
+            <span id="midiClockPopoverStatus" class="midi-clock-status-pill">Interno</span>
+          </div>
         </div>
+
+        <!-- Mapeos activos (individual unbind) -->
+        <div class="popover-section">
+          <div class="popover-row-between">
+            <span class="popover-label" data-tip-title="Mapeos MIDI Activos"
+              data-tip="Lista de todas las notas y CCs vinculados actualmente. Haz clic en × para desvincular un control individual.">Mapeos activos</span>
+            <span id="midiMappingsCount" class="midi-clock-status-pill">0</span>
+          </div>
+          <div id="midiActiveMappingsList" class="midi-mappings-list" aria-label="Lista de mapeos MIDI activos">
+            <div class="midi-mappings-empty">Sin controles MIDI vinculados</div>
+          </div>
+        </div>
+
+        <!-- Telemetría en vivo (1 línea + LED; excluye 0xF8) -->
+        <div class="midi-monitor-box" data-tip-title="Monitor MIDI en Vivo"
+          data-tip="Muestra el último mensaje recibido (Nota, Velocity, Canal o CC). Los pulsos de reloj 0xF8 se filtran para mantener la lectura limpia.">
+          <span class="midi-monitor-led" id="midiMonitorLed" aria-hidden="true"></span>
+          <span class="midi-monitor-text" id="midiMonitorReadout">Esperando señal MIDI (Notas / CC)...</span>
+        </div>
+
+        <label class="popover-check-row" data-tip-title="Silenciar Avisos (Toasts)"
+          data-tip="Oculta las notificaciones emergentes informativas en pantalla para mantener el lienzo 100% limpio en vivo.">
+          <input type="checkbox" id="chkMuteToasts" />
+          <span>🔕 Silenciar avisos emergentes (solo errores)</span>
+        </label>
 
         <!-- Acciones rápidas -->
         <div class="popover-actions-row">
           <button type="button" id="btnMidiLearnPopover" class="sub-btn sub-btn--amber"
             data-tip-title="Activar MIDI Learn"
-            data-tip="Entra en modo aprendizaje para mapear perillas, sliders o botones al mover tu hardware.">🎹 MIDI
+            data-tip="Entra en modo aprendizaje para mapear o desvincular (clic en × / clic derecho) perillas, sliders o botones/CUEs.">🎹 MIDI
             Learn</button>
           <button type="button" id="btnResetMidiMappings" class="sub-btn"
             data-tip-title="Restaurar Mapeos CC"
-            data-tip="Restablece la asignación CC 1–14 por defecto en las perillas y limpia mapeos personalizados.">↺
+            data-tip="Restablece la asignación CC 1–14 por defecto en las perillas y limpia mapeos CC personalizados.">↺
             Reset CC</button>
         </div>
+        <button type="button" id="btnClearAllMidiMappings" class="sub-btn sub-btn--danger"
+          data-tip-title="Limpiar Todos los Mapeos MIDI"
+          data-tip="Borra todas las Notas y CCs vinculados de golpe y apaga cualquier efecto activo en Gate, sin tocar tus CUEs guardados.">🗑️ Limpiar mapeos MIDI (Notas + CCs)</button>
       </div>
     </section>
 
@@ -560,10 +705,10 @@
 
             <!-- 5. Clima & Clips Cloud (Secundario desplegable) -->
             <details class="dock-subaccordion dock-subaccordion--card api-cloud-section" id="apiCloudSection">
-              <summary class="dock-subaccordion-summary" data-tip-title="Clima en Vivo y Clips Cloud"
-                data-tip="Sincroniza el clima real de una ciudad con el mundo 3D o busca loops MP4/GIF en línea.">
+              <summary class="dock-subaccordion-summary" data-tip-title="Clima en Vivo y Clips Públicos"
+                data-tip="Sincroniza el clima real de una ciudad con Open-Meteo (sin clave) o activa loops demo y clips públicos.">
                 <span>🌦️ Clima &amp; Clips Cloud</span>
-                <span class="api-token-status" id="apiTokenStatusPill">Cloud</span>
+                <span class="api-cloud-status" id="apiCloudStatusPill">🟢 Acceso Libre</span>
               </summary>
               <div class="dock-subaccordion-body api-cloud-body">
                 <!-- Clima -->
@@ -580,31 +725,20 @@
                     <button type="button" class="sub-btn api-preset-btn" data-weather-preset="heat">☀️ Solar</button>
                     <button type="button" class="sub-btn api-preset-btn" data-weather-preset="snow">🌫️ Niebla</button>
                   </div>
-                  <div id="weatherStatusBadge" class="api-weather-badge">Clima listo · Sincroniza una ciudad</div>
+                  <div id="weatherStatusBadge" class="api-weather-badge">Clima Open-Meteo listo · Sin clave</div>
                 </div>
 
-                <!-- Clips MP4 / URL Directa -->
+                <!-- Clips MP4 / Loops Demo / URL Directa -->
                 <div class="api-block">
-                  <div class="api-block-label">🎬 Clips MP4 / URL directa</div>
+                  <div class="api-block-label">🎬 Loops Demo &amp; Clips Públicos</div>
                   <div class="api-row">
                     <input type="text" id="apiVideoQueryInput" class="api-input"
-                      placeholder="Buscar tema o pegar URL .mp4/.gif..." value="cyberpunk"
-                      aria-label="Buscar clips MP4 o pegar URL directa" />
+                      placeholder="Buscar tema libre o pegar URL .mp4/.gif..." value="cyberpunk"
+                      aria-label="Buscar clips públicos o pegar URL directa" />
                     <button type="button" id="btnSearchApiVideos" class="sub-btn api-action-btn">🔍 Buscar</button>
                   </div>
-                  <div id="apiVideoResultsGrid" class="api-video-grid" aria-label="Resultados de clips MP4"></div>
+                  <div id="apiVideoResultsGrid" class="api-video-grid" aria-label="Loops demo y clips públicos"></div>
                 </div>
-
-                <!-- API Keys opcionales (ocultas hasta necesitarlas) -->
-                <details class="api-keys-sub">
-                  <summary class="api-keys-summary">🔑 Tokens API opcionales (OpenWeather / GIPHY)</summary>
-                  <div class="api-keys-body">
-                    <input type="password" id="weatherTokenInput" class="api-input"
-                      placeholder="API Key de OpenWeather (opcional)..." aria-label="API Key de OpenWeather" />
-                    <input type="password" id="giphyTokenInput" class="api-input"
-                      placeholder="API Key de GIPHY (opcional)..." aria-label="API Key de GIPHY" />
-                  </div>
-                </details>
               </div>
             </details>
 
@@ -748,6 +882,9 @@
               <button type="button" id="btnLockBpm" class="bpm-lock-btn active" aria-pressed="true">🔒</button>
               <span class="bpm-clock-led" id="bpmClockLed"></span>
               <span id="bpmReadoutText">120 BPM</span>
+              <span id="bpmExtClkBadge" class="bpm-ext-clk-badge" data-tip-title="Reloj MIDI Externo (24 PPQN)"
+                data-tip="BPM y transporte sincronizados vía MIDI Clock desde Ableton/DAW. Vuelve al BPM interno automáticamente si el reloj se detiene >2 s."
+                hidden>EXT CLK</span>
             </span>
 
             <span class="beat-meter" data-tip-title="Compás 4/4"
@@ -896,13 +1033,13 @@
 
   <button type="button" id="btnFloatingShowHUD" class="btn-float" aria-label="Mostrar controles">🎛️</button>
 
-  <script src="tooltipManager.js?v=20261207_vortex_final"></script>
-  <script src="knobComponent.js?v=20261207_vortex_final"></script>
-  <script src="three.min.js?v=20261207_vortex_final"></script>
-  <script src="threeEngine.js?v=20261207_vortex_final"></script>
-  <script src="visualEngine.js?v=20261207_vortex_final"></script>
-  <script src="midiAndBridge.js?v=20261207_vortex_final"></script>
-  <script src="app.js?v=20261207_vortex_final"></script>
+  <script src="tooltipManager.js?v=20261210_vortex_prod_audit_v9"></script>
+  <script src="knobComponent.js?v=20261210_vortex_prod_audit_v9"></script>
+  <script src="three.min.js?v=20261210_vortex_prod_audit_v9"></script>
+  <script src="threeEngine.js?v=20261210_vortex_prod_audit_v9"></script>
+  <script src="visualEngine.js?v=20261210_vortex_prod_audit_v9"></script>
+  <script src="midiAndBridge.js?v=20261210_vortex_prod_audit_v9"></script>
+  <script src="app.js?v=20261210_vortex_prod_audit_v9"></script>
 </body>
 
 </html>

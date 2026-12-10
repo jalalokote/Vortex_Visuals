@@ -15,11 +15,31 @@
 const MIDI_MAPPINGS_KEY = 'vortex_webmidi_cc_mappings_v1';
 const MIDI_SETTINGS_KEY = 'vortex_webmidi_settings_v1';
 
+const NOTE_NAMES_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+function midiNoteToName(note) {
+  const n = Math.max(0, Math.min(127, Math.round(Number(note) || 0)));
+  const name = NOTE_NAMES_SHARP[n % 12];
+  const octave = Math.floor(n / 12) - 2; // Ableton convention: C3 = 60, C1 = 36, C2 = 48
+  return `${name}${octave}`;
+}
+
+const VALID_PITCH_TARGETS = ['off', 'hue', 'frequency', 'detail', 'displace', 'warpScale', 'chroma'];
+
 const DEFAULT_MIDI_SETTINGS = {
   mode: 'auto',             // 'auto' | 'absolute' | 'relative'
   relativeFormat: 'auto',   // 'auto' | 'offset_binary' | 'twos_comp' | 'sign_bit'
   sensitivity: 1.0,         // 0.4 .. 3.0
-  acceleration: true        // progressive speed curve for infinite encoders
+  acceleration: true,       // progressive speed curve for infinite encoders
+  // DAW / Ableton vs. Bio-Input routing isolation
+  dawPort: 'all',           // 'all' or device cleanName
+  dawChannel: 0,            // 0 = Omni, 1..16
+  bioPort: 'all',           // 'all' or device cleanName
+  bioChannel: 0,            // 0 = Omni, 1..16
+  // Note FX, Melodic Modulation & MIDI Clock
+  noteLearnMode: 'auto',    // 'auto' | 'gate' | 'trigger'
+  pitchTarget: 'off',       // 'off' | 'hue' | 'frequency' | 'detail' | 'displace' | 'warpScale' | 'chroma'
+  velImpactEnabled: false,  // Velocity -> impact envelope
+  clockSyncEnabled: false   // 24 PPQN MIDI Clock Sync (0xF8 / 0xFA / 0xFB / 0xFC)
 };
 
 const FORMAT_LABELS = {
@@ -44,12 +64,23 @@ class MidiAndBridgeController {
     this.isMidiLearnActive = false;
     this.armedKnob = null;
     this.armedParam = null;
+    this.hasSavedCcSnapshot = false;
 
     this.midiAccess = null;
     this.connectedDevices = [];
     this.isMidiConnected = false;
+    this.midiPermissionDenied = false;
     this.scanPollTimer = null;
     this.midiSupported = typeof navigator !== 'undefined' && typeof navigator.requestMIDIAccess === 'function';
+    this.noteToName = midiNoteToName;
+
+    // MIDI Clock (24 PPQN) state
+    this.clockTimestamps = [];
+    this.clockSmoothedBpm = null;
+    this.clockTickCount = 0;
+    this.clockActive = false;
+    this.clockRunning = false;
+    this.lastClockRealMs = 0;
 
     // Legacy compatibility flags (WebSockets disabled)
     this.isWsConnected = false;
@@ -61,6 +92,14 @@ class MidiAndBridgeController {
       wsStatus: options.onWsStatusChange || (() => {}),
       learned: options.onLearnAssigned || options.onMidiLearned || (() => {}),
       noteOn: options.onMidiNote || (() => {}),
+      noteOff: options.onMidiNoteOff || (() => {}),
+      noteEvent: options.onMidiNoteEvent || (() => {}),
+      clockTick: options.onMidiClock || (() => {}),
+      clockTransport: options.onMidiTransport || (() => {}),
+      clockStatus: options.onMidiClockStatus || (() => {}),
+      allNotesOff: options.onMidiAllNotesOff || (() => {}),
+      rawMonitor: options.onMidiMonitor || (() => {}),
+      mappingsChange: options.onMidiMappingsChange || (() => {}),
       tdTx: options.onTdTx || (() => {}),
       tdFrame: options.onTdFrame || (() => {}),
       settingsChange: options.onMidiSettingsChange || (() => {})
@@ -68,7 +107,9 @@ class MidiAndBridgeController {
 
     this.loadStoredMappings();
     this.initWebMidi();
-    this.startAutoScanLoop();
+    if (this.midiSupported) {
+      this.startAutoScanLoop();
+    }
   }
 
   // ------------------------------------------------------------ Settings & Persistence
@@ -91,6 +132,32 @@ class MidiAndBridgeController {
       }
       if (typeof parsed.acceleration === 'boolean') {
         this.settings.acceleration = parsed.acceleration;
+      }
+      if (typeof parsed.dawPort === 'string' && parsed.dawPort.trim()) {
+        this.settings.dawPort = parsed.dawPort.trim();
+      }
+      const dawCh = parseInt(parsed.dawChannel, 10);
+      if (!Number.isNaN(dawCh) && dawCh >= 0 && dawCh <= 16) {
+        this.settings.dawChannel = dawCh;
+      }
+      if (typeof parsed.bioPort === 'string' && parsed.bioPort.trim()) {
+        this.settings.bioPort = parsed.bioPort.trim();
+      }
+      const bioCh = parseInt(parsed.bioChannel, 10);
+      if (!Number.isNaN(bioCh) && bioCh >= 0 && bioCh <= 16) {
+        this.settings.bioChannel = bioCh;
+      }
+      if (['auto', 'gate', 'trigger'].includes(parsed.noteLearnMode)) {
+        this.settings.noteLearnMode = parsed.noteLearnMode;
+      }
+      if (VALID_PITCH_TARGETS.includes(parsed.pitchTarget)) {
+        this.settings.pitchTarget = parsed.pitchTarget;
+      }
+      if (typeof parsed.velImpactEnabled === 'boolean') {
+        this.settings.velImpactEnabled = parsed.velImpactEnabled;
+      }
+      if (typeof parsed.clockSyncEnabled === 'boolean') {
+        this.settings.clockSyncEnabled = parsed.clockSyncEnabled;
       }
     } catch (e) {}
   }
@@ -134,6 +201,74 @@ class MidiAndBridgeController {
       }
     }
 
+    let dawFilterChanged = false;
+    if (partial.dawPort !== undefined) {
+      const nextDawPort = (typeof partial.dawPort === 'string' && partial.dawPort.trim()) ? partial.dawPort.trim() : 'all';
+      if (this.settings.dawPort !== nextDawPort) {
+        this.settings.dawPort = nextDawPort;
+        changed = true;
+        dawFilterChanged = true;
+      }
+    }
+    if (partial.dawChannel !== undefined) {
+      const nextDawCh = Math.max(0, Math.min(16, parseInt(partial.dawChannel, 10) || 0));
+      if (this.settings.dawChannel !== nextDawCh) {
+        this.settings.dawChannel = nextDawCh;
+        changed = true;
+        dawFilterChanged = true;
+      }
+    }
+    if (partial.bioPort !== undefined) {
+      const nextBioPort = (typeof partial.bioPort === 'string' && partial.bioPort.trim()) ? partial.bioPort.trim() : 'all';
+      if (this.settings.bioPort !== nextBioPort) {
+        this.settings.bioPort = nextBioPort;
+        changed = true;
+      }
+    }
+    if (partial.bioChannel !== undefined) {
+      const nextBioCh = Math.max(0, Math.min(16, parseInt(partial.bioChannel, 10) || 0));
+      if (this.settings.bioChannel !== nextBioCh) {
+        this.settings.bioChannel = nextBioCh;
+        changed = true;
+      }
+    }
+    if (partial.noteLearnMode && ['auto', 'gate', 'trigger'].includes(partial.noteLearnMode)) {
+      if (this.settings.noteLearnMode !== partial.noteLearnMode) {
+        this.settings.noteLearnMode = partial.noteLearnMode;
+        changed = true;
+      }
+    }
+    if (partial.pitchTarget && VALID_PITCH_TARGETS.includes(partial.pitchTarget)) {
+      if (this.settings.pitchTarget !== partial.pitchTarget) {
+        this.settings.pitchTarget = partial.pitchTarget;
+        changed = true;
+      }
+    }
+    if (partial.velImpactEnabled !== undefined) {
+      const nextVel = Boolean(partial.velImpactEnabled);
+      if (this.settings.velImpactEnabled !== nextVel) {
+        this.settings.velImpactEnabled = nextVel;
+        changed = true;
+      }
+    }
+    if (partial.clockSyncEnabled !== undefined) {
+      const nextClk = Boolean(partial.clockSyncEnabled);
+      if (this.settings.clockSyncEnabled !== nextClk) {
+        this.settings.clockSyncEnabled = nextClk;
+        changed = true;
+        if (!nextClk) {
+          this.resetClockState();
+          this.cb.clockStatus({ active: false, bpm: null, running: false });
+        }
+      }
+    }
+
+    if (dawFilterChanged) {
+      // Safe Gate FX release & clock window reset when switching DAW port/channel
+      this.cb.allNotesOff({ reason: 'filter_change' });
+      this.resetClockState();
+    }
+
     if (changed) {
       this.saveSettings();
       // Reset auto-detection states when switching global mode/format so hardware is cleanly re-evaluated
@@ -145,8 +280,36 @@ class MidiAndBridgeController {
     return this.getSettings();
   }
 
+  // ------------------------------------------------------------ Filtros de Puerto / Canal y MIDI Clock
+  matchesDawPort(deviceName) {
+    return !this.settings.dawPort || this.settings.dawPort === 'all' || this.settings.dawPort === deviceName;
+  }
+
+  matchesDawFilter(deviceName, channel) {
+    return this.matchesDawPort(deviceName) && (!this.settings.dawChannel || this.settings.dawChannel === channel);
+  }
+
+  matchesBioFilter(deviceName, channel) {
+    const portOk = !this.settings.bioPort || this.settings.bioPort === 'all' || this.settings.bioPort === deviceName;
+    const chOk = !this.settings.bioChannel || this.settings.bioChannel === channel;
+    return portOk && chOk;
+  }
+
+  isBioIsolated() {
+    return (this.settings.bioPort && this.settings.bioPort !== 'all') || Boolean(this.settings.bioChannel);
+  }
+
+  resetClockState() {
+    this.clockTimestamps = [];
+    this.clockSmoothedBpm = null;
+    this.clockTickCount = 0;
+    this.clockActive = false;
+    this.clockRunning = false;
+    this.lastClockRealMs = 0;
+  }
+
   // ------------------------------------------------------------ Auto-Conexión Web MIDI API
-  async initWebMidi() {
+  async initWebMidi(isManualRescan = false) {
     if (!this.midiSupported) {
       this.isMidiConnected = false;
       this.connectedDevices = [];
@@ -154,13 +317,18 @@ class MidiAndBridgeController {
         connected: false,
         supported: false,
         devices: [],
-        message: 'MIDI: No soportado'
+        message: 'MIDI no disponible en este navegador — usa Chrome/Edge'
       });
       return false;
     }
 
+    if (isManualRescan) {
+      this.midiPermissionDenied = false;
+    }
+
     try {
       this.midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+      this.midiPermissionDenied = false;
       this.midiAccess.onstatechange = () => {
         this.bindMidiInputs();
       };
@@ -172,23 +340,25 @@ class MidiAndBridgeController {
       setTimeout(() => this.bindMidiInputs(), 1200);
       return true;
     } catch (err) {
-      console.warn('[Web MIDI] Error o permiso pendiente inicializando Web MIDI:', err);
+      this.midiPermissionDenied = true;
       this.isMidiConnected = false;
       this.connectedDevices = [];
       this.cb.midiStatus({
         connected: false,
         supported: true,
+        permissionDenied: true,
         devices: [],
-        message: 'MIDI: Sin permiso'
+        message: 'MIDI: Permiso pendiente'
       });
       return false;
     }
   }
 
   startAutoScanLoop() {
+    if (!this.midiSupported) return;
     if (this.scanPollTimer) clearInterval(this.scanPollTimer);
     this.scanPollTimer = setInterval(() => {
-      if (!this.midiAccess && this.midiSupported) {
+      if (!this.midiAccess && this.midiSupported && !this.midiPermissionDenied) {
         this.initWebMidi();
       } else if (this.midiAccess) {
         this.bindMidiInputs();
@@ -198,6 +368,8 @@ class MidiAndBridgeController {
 
   bindMidiInputs() {
     if (!this.midiAccess) return;
+    const prevDevices = new Set(this.connectedDevices);
+    const seen = new Set();
     const deviceNames = [];
 
     for (const input of this.midiAccess.inputs.values()) {
@@ -208,7 +380,10 @@ class MidiAndBridgeController {
           ? parts[0]
           : rawName;
 
-        deviceNames.push(cleanName);
+        if (!seen.has(cleanName)) {
+          seen.add(cleanName);
+          deviceNames.push(cleanName);
+        }
 
         if (typeof input.open === 'function' && input.connection !== 'open') {
           try { input.open().catch(() => {}); } catch (_) {}
@@ -220,8 +395,18 @@ class MidiAndBridgeController {
       }
     }
 
+    const disconnectedAny = [...prevDevices].some((name) => !seen.has(name));
     this.connectedDevices = deviceNames;
     this.isMidiConnected = deviceNames.length > 0;
+
+    if (disconnectedAny) {
+      // Safe release of held Gate FX if controller/virtual bus disconnects
+      this.cb.allNotesOff({ reason: 'device_disconnect' });
+      if (!this.isMidiConnected || (this.settings.dawPort !== 'all' && !seen.has(this.settings.dawPort))) {
+        this.resetClockState();
+        this.cb.clockStatus({ active: false, bpm: null, running: false });
+      }
+    }
 
     const shortDevice = deviceNames.length === 1
       ? deviceNames[0]
@@ -513,10 +698,60 @@ class MidiAndBridgeController {
     };
   }
 
+  // ------------------------------------------------------------ Receptor de MIDI Clock (24 PPQN)
+  handleMidiClockTick(event, deviceName = 'MIDI USB') {
+    const rawTs = (event && typeof event.timeStamp === 'number' && event.timeStamp > 0)
+      ? event.timeStamp
+      : performance.now();
+
+    this.lastClockRealMs = performance.now();
+
+    if (this.clockTimestamps.length > 0) {
+      const prevTs = this.clockTimestamps[this.clockTimestamps.length - 1];
+      if (rawTs <= prevTs || (rawTs - prevTs) > 250) {
+        this.clockTimestamps = [];
+      }
+    }
+
+    this.clockTimestamps.push(rawTs);
+    if (this.clockTimestamps.length > 49) {
+      this.clockTimestamps.shift(); // Window up to 48 intervals (2 beats at 24 PPQN)
+    }
+
+    let rawBpm = null;
+    const len = this.clockTimestamps.length;
+    if (len >= 13) {
+      const avgIntervalMs = (this.clockTimestamps[len - 1] - this.clockTimestamps[0]) / (len - 1);
+      if (avgIntervalMs > 5 && avgIntervalMs < 200) {
+        const instantBpm = Math.max(40, Math.min(240, 60000 / (avgIntervalMs * 24)));
+        rawBpm = instantBpm;
+        this.clockSmoothedBpm = this.clockSmoothedBpm === null
+          ? instantBpm
+          : (this.clockSmoothedBpm * 0.86 + instantBpm * 0.14);
+        this.clockActive = true;
+      }
+    }
+
+    const quarterPulse = (this.clockTickCount === 0);
+    const tickInBeat = this.clockTickCount;
+    this.clockTickCount = (this.clockTickCount + 1) % 24;
+
+    if (this.clockActive && (quarterPulse || tickInBeat % 6 === 0)) {
+      this.cb.clockTick({
+        bpm: this.clockSmoothedBpm,
+        rawBpm,
+        quarterPulse,
+        tickInBeat,
+        deviceName,
+        active: true
+      });
+    }
+  }
+
   // ------------------------------------------------------------ Procesamiento de Mensajes MIDI
   handleRawMidiMessage(event, deviceName = 'MIDI USB') {
     const data = event && event.data;
-    if (!data || data.length < 2) return;
+    if (!data || data.length < 1) return;
 
     if (!this.isMidiConnected) {
       this.isMidiConnected = true;
@@ -532,31 +767,115 @@ class MidiAndBridgeController {
     }
 
     const status = data[0];
-    // Ignorar mensajes de reloj/sistema en tiempo real (0xF8..0xFF)
-    if (status >= 0xf8) return;
 
-    const command = status & 0xf0;
-    const ccOrNote = data[1];
-    const rawValue = data.length > 2 ? data[2] : 0;
+    // System Real-Time (0xF8..0xFF): 1-byte messages, never logged to mini-monitor
+    if (status >= 0xf8) {
+      if (!this.matchesDawPort(deviceName)) return;
 
-    // 1. Control Change (0xB0 / 176..191 en cualquier canal MIDI 1..16)
-    if (command === 0xb0) {
-      const normalizedAbs = Math.max(0.0, Math.min(1.0, rawValue / 127.0));
-      this.handleMidiCC(ccOrNote, normalizedAbs, deviceName, rawValue);
+      if (status === 0xf8) {
+        this.handleMidiClockTick(event, deviceName);
+      } else if (status === 0xfa) {
+        this.clockTickCount = 0;
+        this.clockTimestamps = [];
+        this.clockRunning = true;
+        this.lastClockRealMs = performance.now();
+        this.cb.clockTransport({ type: 'start', deviceName });
+      } else if (status === 0xfb) {
+        this.clockRunning = true;
+        this.lastClockRealMs = performance.now();
+        this.cb.clockTransport({ type: 'continue', deviceName });
+      } else if (status === 0xfc) {
+        this.clockRunning = false;
+        this.cb.allNotesOff({ reason: 'midi_stop', deviceName });
+        this.cb.clockTransport({ type: 'stop', deviceName });
+      }
       return;
     }
 
-    // 2. Note On (0x90) con velocidad > 0 para pads/botones
-    if (command === 0x90 && rawValue > 0) {
-      this.cb.noteOn(ccOrNote, rawValue, deviceName);
+    if (data.length < 2) return;
+
+    const command = status & 0xf0;
+    const channel = (status & 0x0f) + 1;
+    const data1 = data[1];
+    const data2 = data.length > 2 ? data[2] : 0;
+
+    const matchesDaw = this.matchesDawFilter(deviceName, channel);
+    const matchesBio = this.matchesBioFilter(deviceName, channel);
+
+    // 1. Control Change (0xB0 / 176..191 en canales MIDI 1..16)
+    if (command === 0xb0) {
+      if ((data1 === 123 || data1 === 120) && matchesDaw) {
+        this.cb.allNotesOff({ reason: `cc${data1}`, channel, deviceName });
+        this.cb.rawMonitor({
+          type: 'cc',
+          cc: data1,
+          raw: data2,
+          channel,
+          deviceName,
+          label: 'All Notes Off'
+        });
+        return;
+      }
+      const normalizedAbs = Math.max(0.0, Math.min(1.0, data2 / 127.0));
+      this.handleMidiCC(data1, normalizedAbs, deviceName, data2, { channel, matchesDaw, matchesBio });
+      return;
+    }
+
+    // 2. Note On (0x90, vel > 0)
+    if (command === 0x90 && data2 > 0) {
+      const payload = {
+        isNoteOn: true,
+        note: data1,
+        noteName: midiNoteToName(data1),
+        velocity: data2,
+        channel,
+        deviceName,
+        matchesDaw,
+        matchesBio
+      };
+      this.cb.rawMonitor({ type: 'note_on', ...payload });
+      this.cb.noteEvent(payload);
+      this.cb.noteOn(data1, data2, deviceName, payload);
+      return;
+    }
+
+    // 3. Note Off (0x80 o 0x90 con vel = 0)
+    if (command === 0x80 || (command === 0x90 && data2 === 0)) {
+      const payload = {
+        isNoteOn: false,
+        note: data1,
+        noteName: midiNoteToName(data1),
+        velocity: 0,
+        channel,
+        deviceName,
+        matchesDaw,
+        matchesBio
+      };
+      this.cb.rawMonitor({ type: 'note_off', ...payload });
+      this.cb.noteEvent(payload);
+      this.cb.noteOff(data1, 0, deviceName, payload);
     }
   }
 
-  // Helper de prueba rápida desde consola (simula un mensaje MIDI CC crudo de 7 bits 0..127)
-  simulateCC(ccNumber, raw7Bit, deviceName = 'Simulador MIDI') {
+  // Helpers de prueba rápida desde consola
+  simulateCC(ccNumber, raw7Bit, deviceName = 'Simulador MIDI', channel = 1) {
     const cc = Math.max(0, Math.min(127, Math.round(Number(ccNumber))));
     const raw = Math.max(0, Math.min(127, Math.round(Number(raw7Bit))));
-    this.handleRawMidiMessage({ data: new Uint8Array([0xb0, cc, raw]) }, deviceName);
+    const ch = Math.max(1, Math.min(16, parseInt(channel, 10) || 1)) - 1;
+    this.handleRawMidiMessage({ data: new Uint8Array([0xb0 | ch, cc, raw]) }, deviceName);
+  }
+
+  simulateNote(noteNumber, velocity = 110, channel = 1, deviceName = 'Simulador MIDI') {
+    const note = Math.max(0, Math.min(127, Math.round(Number(noteNumber))));
+    const vel = Math.max(0, Math.min(127, Math.round(Number(velocity))));
+    const ch = Math.max(1, Math.min(16, parseInt(channel, 10) || 1)) - 1;
+    const status = vel > 0 ? (0x90 | ch) : (0x80 | ch);
+    this.handleRawMidiMessage({ data: new Uint8Array([status, note, vel]) }, deviceName);
+  }
+
+  simulateClockByte(byteVal, deviceName = 'Simulador MIDI', timeStamp = performance.now()) {
+    const b = Number(byteVal) & 0xff;
+    this.handleRawMidiMessage({ data: new Uint8Array([b]), timeStamp }, deviceName);
   }
 
   // ------------------------------------------------------------ Registro de Perillas y Sliders (Parámetros)
@@ -566,6 +885,8 @@ class MidiAndBridgeController {
       const cc = Number(this.storedByTarget.get(knob.id));
       knob.setMidiCC(cc);
       this.ccMap.set(cc, knob.id);
+    } else if (this.hasSavedCcSnapshot) {
+      knob.setMidiCC(null);
     } else if (knob.cc !== null && knob.cc !== undefined) {
       const cc = Number(knob.cc);
       if (!this.ccMap.has(cc)) {
@@ -575,7 +896,10 @@ class MidiAndBridgeController {
     }
 
     knob.onContextMenu = (instance) => {
-      this.clearMapping(instance.id);
+      const removed = this.clearMapping(instance.id);
+      if (removed) {
+        this.cb.mappingsChange({ action: 'unbind_context', targetId: instance.id, label: instance.label });
+      }
     };
   }
 
@@ -614,7 +938,10 @@ class MidiAndBridgeController {
       param.learnBtn.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        this.clearMapping(param.id);
+        const removed = this.clearMapping(param.id);
+        if (removed) {
+          this.cb.mappingsChange({ action: 'unbind_context', targetId: param.id, label: param.label });
+        }
       });
     }
 
@@ -641,7 +968,12 @@ class MidiAndBridgeController {
   // ------------------------------------------------------------ Persistencia de Mapeos MIDI CC
   loadStoredMappings() {
     try {
-      const raw = localStorage.getItem(MIDI_MAPPINGS_KEY) || localStorage.getItem('vortex_udp_midi_mappings') || '[]';
+      const rawNew = localStorage.getItem(MIDI_MAPPINGS_KEY);
+      const rawLegacy = localStorage.getItem('vortex_udp_midi_mappings');
+      if (rawNew !== null) {
+        this.hasSavedCcSnapshot = true;
+      }
+      const raw = rawNew !== null ? rawNew : (rawLegacy || '[]');
       const stored = JSON.parse(raw);
       if (Array.isArray(stored)) {
         stored.forEach(({ targetId, knobId, cc }) => {
@@ -657,10 +989,25 @@ class MidiAndBridgeController {
 
   saveMappings() {
     try {
+      this.hasSavedCcSnapshot = true;
       const arr = [];
       this.ccMap.forEach((targetId, cc) => arr.push({ targetId, knobId: targetId, cc: Number(cc) }));
       localStorage.setItem(MIDI_MAPPINGS_KEY, JSON.stringify(arr));
+      localStorage.removeItem('vortex_udp_midi_mappings');
     } catch (e) {}
+  }
+
+  getActiveCcMappings() {
+    const list = [];
+    this.ccMap.forEach((targetId, cc) => {
+      if (this.knobs.has(targetId)) {
+        list.push({ targetId, label: this.knobs.get(targetId).label || targetId, cc: Number(cc), type: 'knob' });
+      } else if (this.params.has(targetId)) {
+        list.push({ targetId, label: this.params.get(targetId).label || targetId, cc: Number(cc), type: 'param' });
+      }
+    });
+    list.sort((a, b) => a.cc - b.cc);
+    return list;
   }
 
   assignCC(targetOrId, ccNumber) {
@@ -670,6 +1017,7 @@ class MidiAndBridgeController {
 
     const previousOwnerId = this.ccMap.get(cc);
     if (previousOwnerId && previousOwnerId !== targetId) {
+      this.storedByTarget.delete(previousOwnerId);
       if (this.knobs.has(previousOwnerId)) {
         this.knobs.get(previousOwnerId).setMidiCC(null);
       }
@@ -691,6 +1039,7 @@ class MidiAndBridgeController {
       const knob = this.knobs.get(targetId);
       knob.setMidiCC(cc);
       this.saveMappings();
+      this.cb.mappingsChange({ action: 'assign', targetId: knob.id, cc });
       this.cb.learned({ id: knob.id, label: knob.label, channelName: knob.channelName, type: 'knob' }, cc);
     } else if (this.params.has(targetId)) {
       const param = this.params.get(targetId);
@@ -698,29 +1047,69 @@ class MidiAndBridgeController {
       param.isArmed = false;
       this.updateParamLearnButtonUI(param);
       this.saveMappings();
+      this.cb.mappingsChange({ action: 'assign', targetId: param.id, cc });
       this.cb.learned({ id: param.id, label: param.label, channelName: param.label, type: 'param' }, cc);
     }
   }
 
   clearMapping(targetOrId) {
     const targetId = typeof targetOrId === 'string' ? targetOrId : (targetOrId && targetOrId.id);
-    if (!targetId) return;
+    if (!targetId) return false;
 
+    let hadMapping = this.storedByTarget.has(targetId);
     this.ccMap.forEach((existingId, cc) => {
-      if (existingId === targetId) this.ccMap.delete(cc);
+      if (existingId === targetId) {
+        this.ccMap.delete(cc);
+        hadMapping = true;
+      }
     });
     this.storedByTarget.delete(targetId);
 
+    if (this.armedKnob && this.armedKnob.id === targetId) {
+      this.armedKnob.setArmed(false);
+      this.armedKnob = null;
+    }
+    if (this.armedParam && this.armedParam.id === targetId) {
+      this.armedParam.isArmed = false;
+      this.armedParam = null;
+    }
+
     if (this.knobs.has(targetId)) {
-      this.knobs.get(targetId).setMidiCC(null);
+      const knob = this.knobs.get(targetId);
+      if (knob.cc !== null && knob.cc !== undefined) hadMapping = true;
+      knob.setMidiCC(null);
     }
     if (this.params.has(targetId)) {
       const param = this.params.get(targetId);
+      if (param.cc !== null && param.cc !== undefined) hadMapping = true;
       param.cc = null;
       param.isArmed = false;
       this.updateParamLearnButtonUI(param);
     }
     this.saveMappings();
+    this.cb.mappingsChange({ action: 'clear', targetId });
+    return hadMapping;
+  }
+
+  clearAllMappings() {
+    this.ccMap.clear();
+    this.storedByTarget.clear();
+    this.ccStates.clear();
+    this.targetNormCache.clear();
+    this.hasSavedCcSnapshot = true;
+    this.disarmAllTargets();
+
+    this.knobs.forEach((knob) => {
+      knob.setMidiCC(null);
+    });
+    this.params.forEach((param) => {
+      param.cc = null;
+      param.isArmed = false;
+      this.updateParamLearnButtonUI(param);
+    });
+    this.saveMappings();
+    this.cb.allNotesOff({ reason: 'clear_all_mappings' });
+    this.cb.mappingsChange({ action: 'clear_all' });
   }
 
   resetDefaultMappings() {
@@ -728,6 +1117,7 @@ class MidiAndBridgeController {
       localStorage.removeItem(MIDI_MAPPINGS_KEY);
       localStorage.removeItem('vortex_udp_midi_mappings');
     } catch (e) {}
+    this.hasSavedCcSnapshot = false;
     this.ccMap.clear();
     this.storedByTarget.clear();
     this.ccStates.clear();
@@ -761,6 +1151,7 @@ class MidiAndBridgeController {
       param.isArmed = false;
       this.updateParamLearnButtonUI(param);
     });
+    this.cb.mappingsChange({ action: 'reset_defaults' });
   }
 
   // ------------------------------------------------------------ Sistema MIDI Learn (Perillas + Sliders)
@@ -840,14 +1231,41 @@ class MidiAndBridgeController {
   }
 
   // ------------------------------------------------------------ Ruteo de CC Entrante (Universal)
-  handleMidiCC(ccRaw, valueRaw, source = 'Web MIDI', raw7Bit = null) {
+  handleMidiCC(ccRaw, valueRaw, source = 'Web MIDI', raw7Bit = null, meta = {}) {
     const cc = Number(ccRaw);
     const fallbackNorm = Math.max(0.0, Math.min(1.0, Number(valueRaw)));
     if (Number.isNaN(cc) || Number.isNaN(fallbackNorm)) return;
 
+    const channel = meta.channel || 1;
+    const matchesDaw = meta.matchesDaw !== undefined ? Boolean(meta.matchesDaw) : true;
+    const matchesBio = meta.matchesBio !== undefined ? Boolean(meta.matchesBio) : true;
+
     const raw7 = (raw7Bit !== null && raw7Bit !== undefined)
       ? Math.max(0, Math.min(127, Math.round(Number(raw7Bit))))
       : Math.round(fallbackNorm * 127);
+
+    // If CC does not match DAW filter, forward strictly to Bio-Input / monitor without touching knobs or MIDI Learn
+    if (!matchesDaw) {
+      const bioPayload = {
+        source,
+        deviceName: source,
+        channel,
+        matchesDaw: false,
+        matchesBio,
+        cc,
+        value: fallbackNorm,
+        raw: raw7,
+        isRelative: false,
+        format: 'absolute',
+        formatLabel: FORMAT_LABELS.absolute,
+        delta: 0,
+        targetId: null,
+        targetLabel: matchesBio ? 'Bio-Input' : null
+      };
+      this.cb.rawMonitor({ type: 'cc', ...bioPayload });
+      this.cb.activity(bioPayload);
+      return;
+    }
 
     // Determinar el target actual (si estamos en Learn o mapeo normal)
     let activeTargetId = null;
@@ -869,8 +1287,12 @@ class MidiAndBridgeController {
       else if (this.params.has(activeTargetId)) targetLabel = this.params.get(activeTargetId).label;
     }
 
-    this.cb.activity({
+    const activityPayload = {
       source,
+      deviceName: source,
+      channel,
+      matchesDaw: true,
+      matchesBio,
       cc,
       value: finalNorm,
       raw: raw7,
@@ -880,7 +1302,10 @@ class MidiAndBridgeController {
       delta: decoded.delta,
       targetId: activeTargetId,
       targetLabel
-    });
+    };
+
+    this.cb.rawMonitor({ type: 'cc', ...activityPayload });
+    this.cb.activity(activityPayload);
 
     // a) Si hay un Slider/Parámetro esperando MIDI Learn
     if (this.armedParam) {
@@ -925,4 +1350,10 @@ class MidiAndBridgeController {
   sendTdAudio() {}
 }
 
-window.MidiAndBridgeController = MidiAndBridgeController;
+MidiAndBridgeController.noteToName = midiNoteToName;
+if (typeof window !== 'undefined') {
+  window.MidiAndBridgeController = MidiAndBridgeController;
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = MidiAndBridgeController;
+}

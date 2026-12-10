@@ -101,6 +101,7 @@ class VisualEngine {
     };
     this.paramLerps = Object.create(null);
     this.audioMod = { displace: 0, feedback: 0, chroma: 0, kaleido: 0 };
+    this.midiImpact = 0.0;
 
     // Crossfade 2D, calibrated palette blending, source fade, and smooth toggles
     this.prevGenMode = 0;
@@ -947,6 +948,11 @@ class VisualEngine {
     const a = this.audio;
     if (!a.context) {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) {
+        const err = new Error('Web Audio API no soportada en este navegador.');
+        err.name = 'NotSupportedError';
+        throw err;
+      }
       a.context = new AudioCtx();
     }
     if (!a.analyser) {
@@ -1001,6 +1007,14 @@ class VisualEngine {
 
   /** Capture live audio from a specific input device (e.g. BlackHole 2ch, SSL 2) or default mic. */
   async startDeviceAudio(deviceId = '') {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      const err = new Error(window.isSecureContext
+        ? 'getUserMedia no está disponible en este navegador.'
+        : 'La captura de audio requiere HTTPS o localhost.');
+      err.name = window.isSecureContext ? 'NotSupportedError' : 'SecurityError';
+      throw err;
+    }
+
     const a = this._ensureAudioGraph();
     this._disconnectAudioInputs();
 
@@ -1016,6 +1030,14 @@ class VisualEngine {
     try {
       a.stream = await navigator.mediaDevices.getUserMedia(constraints);
     } catch (err) {
+      const canRetryFallback = err && (
+        err.name === 'OverconstrainedError' ||
+        err.name === 'ConstraintNotSatisfiedError' ||
+        err.name === 'TypeError'
+      );
+      if (!canRetryFallback) {
+        throw err;
+      }
       const fallback = deviceId ? { audio: { deviceId: { exact: deviceId } }, video: false } : { audio: true, video: false };
       a.stream = await navigator.mediaDevices.getUserMedia(fallback);
     }
@@ -1373,7 +1395,7 @@ class VisualEngine {
   }
 
   setBPM(bpm) {
-    this.params.bpm = Math.max(40, Math.min(200, Number(bpm) || 120));
+    this.params.bpm = Math.max(40, Math.min(240, Number(bpm) || 120));
   }
 
   setPulseEnabled(enabled) {
@@ -1400,7 +1422,14 @@ class VisualEngine {
     this.params.lfoTarget = map[target] !== undefined ? map[target] : String(target || 'deform').toLowerCase();
   }
 
-  triggerBurst() { this.params.burst = 1.0; }
+  triggerBurst(intensity = 1.0) {
+    const level = Math.max(0.12, Math.min(1.0, Number(intensity) || 1.0));
+    this.params.burst = Math.max(this.params.burst || 0, level);
+  }
+
+  setMidiImpact(val) {
+    this.midiImpact = Math.max(0.0, Math.min(1.0, Number(val) || 0));
+  }
 
   resyncBeat() {
     this.beatPos = Math.ceil(this.beatPos);
@@ -1475,7 +1504,7 @@ class VisualEngine {
       }
 
       // Clock: speed-controlled animation phase + BPM beat accumulator
-      const bpmVal = Math.max(40, Math.min(200, Number(P.bpm) || 120));
+      const bpmVal = Math.max(40, Math.min(240, Number(P.bpm) || 120));
       const bpmScale = Math.max(0.25, bpmVal / 120.0);
       this.phase += dt * (0.1 + RP.speed * 1.8) * bpmScale;
       this.beatPos += dt * (bpmVal / 60.0);
@@ -1506,8 +1535,9 @@ class VisualEngine {
       const bass = this.audio.bass * sens;
       const mid = this.audio.mid * sens;
       const treble = this.audio.treble * sens;
-      const beatPulse = (this.audio.beatPulse || 0) * Math.min(1.0, 0.35 + sens * 0.85);
-      const zoom = 1.0 + bass * 0.11 + beatPulse * 0.035;
+      const midiImp = this.midiImpact || 0;
+      const beatPulse = Math.min(1.35, (this.audio.beatPulse || 0) * Math.min(1.0, 0.35 + sens * 0.85) + midiImp * 0.9);
+      const zoom = 1.0 + bass * 0.11 + beatPulse * 0.035 + midiImp * 0.045;
       const rot = RP.mirrorAngle * Math.PI * 2 + (modKaleido ? bi * 0.42 : 0.0);
       const bioDeform = (this.bioValue || 0) * 0.35;
       const displace = Math.min(1.8, RP.displace + (this.audioMod.displace || 0) + (modDeform ? uni * 0.58 : 0.0) + bioDeform);
