@@ -15,13 +15,6 @@ Funciona de manera totalmente estática en **GitHub Pages** (`HTTPS`), sin termi
 4. Carga una pista local (`MP3`, `WAV`, `FLAC`) o activa **`🎙️ Live`** en la pestaña **`Audio`** para que los visuales reaccionen al espectro musical en vivo.
 5. Ajusta perillas rotativas, pads de deformación/color, texto en vivo o programa tus **8 CUEs** en el **`04 · Secuenciador`**.
 
-### Cómo subir `LISTO_PARA_GITHUB/` a GitHub Pages
-1. Crea un repositorio nuevo en GitHub (público o privado).
-2. Sube el contenido completo de la carpeta `LISTO_PARA_GITHUB/` a la raíz de tu rama `main` (`index.html`, `style.css`, los archivos `.js`, `media/` y este `README.md`).
-3. En tu repositorio ve a **Settings → Pages**.
-4. En **Build and deployment → Source**, elige **Deploy from a branch**, selecciona la rama **`main`** y la carpeta **`/ (root)`**, y guarda.
-5. En unos segundos tu sitio quedará publicado en `https://<tu-usuario>.github.io/<tu-repositorio>/` con soporte completo para `Audio`, `Cámara` y `Web MIDI` sobre `HTTPS`.
-
 ### Vista previa local opcional
 Si deseas probarlo localmente sin abrir ningún backend:
 ```bash
